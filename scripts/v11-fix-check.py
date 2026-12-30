@@ -32,7 +32,7 @@ import urllib.request
 from playwright.sync_api import sync_playwright
 
 BASE = os.environ.get("APP_URL", "https://iqra.useclasspilot.com").rstrip("/") + "/"
-API = os.environ.get("API_URL", "https://kiip-uzbek-api.allen-ali.workers.dev").rstrip("/")
+API = os.environ.get("API_URL", "https://iqra.useclasspilot.com").rstrip("/")
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 V9 = os.path.join(ROOT, "screenshots", "v9")
 os.makedirs(V9, exist_ok=True)

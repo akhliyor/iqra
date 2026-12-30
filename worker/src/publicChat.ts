@@ -11,7 +11,7 @@
  */
 import type { Env } from './lib'
 import { str } from './lib'
-import { clientIp } from './auth'
+import { clientKey } from './rate'
 import { chatJson } from './ai'
 import { fail, readJson, reply } from './http'
 import { PUBLIC_CONCIERGE_SYSTEM, PUBLIC_CONCIERGE_LANG_EN, PUBLIC_CONCIERGE_LANG_UZ } from './knowledge'
@@ -73,7 +73,8 @@ export async function apiPublicChat(request: Request, env: Env): Promise<Respons
     return fail(400, 'bad_request', lang === 'en' ? 'Type a question first.' : 'Avval savolingizni yozing.', request)
   }
 
-  const ip = clientIp(request)
+  // The column is still named `ip`, but the value is the hashed caller key (raw IPs are not stored).
+  const ip = await clientKey(request)
   const day = publicChatDay()
   const gate = await reservePublicChat(env, ip, day)
   if (!gate.allowed) {
@@ -111,6 +112,7 @@ export async function apiPublicChat(request: Request, env: Env): Promise<Respons
       request,
     )
   } catch (error) {
+    console.error('public_chat_ai_failed', String(error instanceof Error ? error.message : error).slice(0, 160))
     return reply(
       {
         ok: false,
@@ -121,7 +123,6 @@ export async function apiPublicChat(request: Request, env: Env): Promise<Respons
           lang === 'en'
             ? 'AI Ustoz is not answering this second. Try again in a minute, or create a free account.'
             : 'AI Ustoz hozir javob bera olmadi. Bir daqiqadan keyin qayta urinib ko‘ring yoki bepul hisob yarating.',
-        detail: String(error instanceof Error ? error.message : error).slice(0, 160),
       },
       502,
       request,

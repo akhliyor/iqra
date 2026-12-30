@@ -8,7 +8,7 @@
  * could pass the OAuth return-origin check and read CORS responses; they are gone.
  */
 
-const MAX_BODY = 400_000
+export const MAX_BODY = 400_000
 
 const APP_ORIGINS = new Set<string>([
   'https://iqra.useclasspilot.com',
@@ -88,11 +88,11 @@ export function reply(body: unknown, status: number, request: Request, extra: Re
 export const fail = (status: number, code: string, message: string, request: Request) =>
   reply({ ok: false, error: code, message }, status, request)
 
-export async function readJson(request: Request): Promise<any> {
+export async function readJson(request: Request, maxBody = MAX_BODY): Promise<any> {
   const len = Number(request.headers.get('content-length') || 0)
-  if (len > MAX_BODY) throw new Error('too_large')
+  if (len > maxBody) throw new Error('too_large')
   const text = await request.text()
-  if (text.length > MAX_BODY) throw new Error('too_large')
+  if (text.length > maxBody) throw new Error('too_large')
   if (!text) return {}
   try {
     return JSON.parse(text)

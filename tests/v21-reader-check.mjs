@@ -554,6 +554,8 @@ const env = {
   UPLOADS: new FakeR2(),
   AI_MODEL: '@cf/meta/test-model',
   APP_BASE_URL: ORIGIN,
+  // Hardening 2026-12-30: auth fails closed without SESSION_SECRET (sessions are HMAC ids).
+  SESSION_SECRET: 'v21-reader-test-secret',
 }
 
 async function call(path, { method = 'GET', token, body, rawBody, headers = {} } = {}) {

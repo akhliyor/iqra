@@ -26,7 +26,8 @@
  */
 import { type Env, b64url, hmacHex, newId, randomToken, sha256hex, safeEqual, str, unb64url } from './lib'
 import { reply, fail, readJson } from './http'
-import { linkIdentity, linkSecret, openSession, sessionUser, upsertExternalUser } from './auth'
+import { rateLimit } from './rate'
+import { browserNonceHash, linkIdentity, linkSecret, openSession, sessionUser, upsertExternalUser } from './auth'
 import { TELEGRAM_QUIZ, quizById } from './telegramQuiz'
 import {
   buildCronNewsletterText,
@@ -276,17 +277,30 @@ export async function telegramLinkToken(env: Env, userId: string): Promise<strin
  *      code done with its session token — then answers in Telegram with the way back.
  *   3. The browser polls telegramLoginTake(); the moment the code is done it receives the session
  *      once. The code row is deleted as it is handed over, so it can never be replayed.
+ *
+ * Security (2026-12-30): a login code is bound to the browser that asked for it. telegram-init
+ * stores SHA-256(SESSION_SECRET : "browser" : nonce); telegram-poll must present the same nonce or
+ * the code answers `wrong_browser`. A code sent to someone else's Telegram therefore opens nothing
+ * for whoever polled it, and the TTL is 3 minutes.
  */
-export const TELEGRAM_LOGIN_TTL_MS = 10 * 60_000
+export const TELEGRAM_LOGIN_TTL_MS = 3 * 60_000
 
 export interface TelegramLoginStart {
   code: string
   deepLink: string
   botUsername: string
   expiresInMs: number
+  /** last 4 characters of the code, shown in the browser sheet and the bot's reply to compare */
+  codeSuffix: string
 }
 
-export async function telegramLoginInit(env: Env, targetUserId: string | null = null): Promise<TelegramLoginStart> {
+export async function telegramLoginInit(
+  env: Env,
+  targetUserId: string | null = null,
+  browser = '',
+): Promise<TelegramLoginStart> {
+  const nonce = String(browser || '').trim().slice(0, 80)
+  if (!nonce) throw new Error('browser_required')
   const now = Date.now()
   // Housekeeping: codes past their TTL never need to survive another sign-in.
   await env.DB.prepare('DELETE FROM telegram_login_codes WHERE created_at < ?1')
@@ -295,19 +309,27 @@ export async function telegramLoginInit(env: Env, targetUserId: string | null = 
     .catch(() => undefined)
   const suffix = randomToken(18).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24)
   const code = `login_${suffix}`
+  const browserHashValue = await browserNonceHash(linkSecret(env), nonce)
   // target_user_id (#10714): when a signed-in browser starts this login, Telegram attaches to THAT
   // account instead of creating a separate one.
   await env.DB.prepare(
-    'INSERT INTO telegram_login_codes (code, status, user_id, session_token, created_at, target_user_id) VALUES (?1, ?2, NULL, NULL, ?3, ?4)',
+    'INSERT INTO telegram_login_codes (code, status, user_id, session_token, created_at, target_user_id, browser_hash) VALUES (?1, ?2, NULL, NULL, ?3, ?4, ?5)',
   )
-    .bind(code, 'pending', now, targetUserId || null)
+    .bind(code, 'pending', now, targetUserId || null, browserHashValue)
     .run()
-  return { code, deepLink: `${TELEGRAM_LINK_PREFIX}${code}`, botUsername: BOT_USERNAME, expiresInMs: TELEGRAM_LOGIN_TTL_MS }
+  return {
+    code,
+    deepLink: `${TELEGRAM_LINK_PREFIX}${code}`,
+    botUsername: BOT_USERNAME,
+    expiresInMs: TELEGRAM_LOGIN_TTL_MS,
+    codeSuffix: code.slice(-4),
+  }
 }
 
 export type TelegramLoginTake =
   | { status: 'pending' }
   | { status: 'expired' }
+  | { status: 'wrong_browser' }
   | { status: 'done'; userId: string; token: string }
 
 /** How long a claimed code may still be redeemed again — covers the Telegram return tab racing Safari. */
@@ -319,11 +341,11 @@ export const TELEGRAM_LOGIN_GRACE_MS = 30_000
  * redeems it first (the original Safari poll or Telegram's «🚀 Iqra'ga qaytish» tab) signs in
  * cleanly. After the grace window the row is deleted and the code can never be replayed.
  */
-export async function telegramLoginTake(env: Env, rawCode: string): Promise<TelegramLoginTake> {
+export async function telegramLoginTake(env: Env, rawCode: string, browser = ''): Promise<TelegramLoginTake> {
   const code = str(rawCode, 80)
   if (!code || !code.startsWith('login_')) return { status: 'expired' }
   const read = () =>
-    env.DB.prepare('SELECT status, user_id, session_token, created_at, claimed_at FROM telegram_login_codes WHERE code = ?1')
+    env.DB.prepare('SELECT status, user_id, session_token, created_at, claimed_at, browser_hash FROM telegram_login_codes WHERE code = ?1')
       .bind(code)
       .first()
       .catch(() => null)
@@ -336,6 +358,12 @@ export async function telegramLoginTake(env: Env, rawCode: string): Promise<Tele
       .run()
       .catch(() => undefined)
     return { status: 'expired' }
+  }
+  // The code belongs to the browser that asked for it: another browser (or no nonce at all) is refused.
+  const nonce = String(browser || '').trim().slice(0, 80)
+  const storedHash = String(row.browser_hash || '')
+  if (!storedHash || !nonce || !safeEqual(storedHash, await browserNonceHash(linkSecret(env), nonce))) {
+    return { status: 'wrong_browser' }
   }
   if (String(row.status) === 'done') {
     // Atomic first claim: only the poll that flips done → claimed carries the session forward.
@@ -449,7 +477,7 @@ async function completeTelegramAppLogin(env: Env, code: string, message: any): P
   await sendTelegramMessage(
     env,
     chatId,
-    '✅ Iqra hisobingizga muvaffaqiyatli kirdingiz! Brauzerga qayting.',
+    `✅ Iqra hisobingizga muvaffaqiyatli kirdingiz! (kod: <b>${escHtml(code.slice(-4))}</b>) Brauzeringizda shu kod turganini tekshiring, so‘ng unga qayting.`,
     { inline_keyboard: [[{ text: "🚀 Iqra'ga qaytish", url: `${APP_LINK}/?tg_login=${encodeURIComponent(code)}` }]] },
   )
   return true
@@ -807,25 +835,27 @@ export const APP_OPEN_KEYBOARD: Keyboard = {
 export const TG_OPEN_TTL_MS = 60 * 60_000
 
 /**
- * HMAC-signed, stateless auto-login token for the Telegram «🌐 Iqra'ni ochish» button.
- * The token carries the user id and an expiry; only the worker (SESSION_SECRET) can sign it.
+ * HMAC-signed, single-use auto-login token for the Telegram «🌐 Iqra'ni ochish» button.
+ * The token carries the user id, an expiry and a random jti; only the worker (SESSION_SECRET) can
+ * sign it and the jti is recorded once in D1 when redeemed (auth.ts consumeTelegramOpenJti).
  */
 export async function makeTelegramOpenToken(env: Env, userId: string, now = Date.now(), ttlMs = TG_OPEN_TTL_MS): Promise<string> {
-  const body = b64url(JSON.stringify({ u: userId, t: 'tg_open', e: now + ttlMs }))
+  const jti = randomToken(12).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 16)
+  const body = b64url(JSON.stringify({ u: userId, t: 'tg_open', e: now + ttlMs, j: jti }))
   const sig = await hmacHex(linkSecret(env), `tg_open:${body}`)
   return `${body}~${sig}`
 }
 
-export async function parseTelegramOpenToken(env: Env, token: string, now = Date.now()): Promise<{ userId: string } | null> {
+export async function parseTelegramOpenToken(env: Env, token: string, now = Date.now()): Promise<{ userId: string; jti: string; expiresAt: number } | null> {
   const [body, sig] = String(token || '').split('~')
   if (!body || !sig) return null
   const expected = await hmacHex(linkSecret(env), `tg_open:${body}`)
   if (!safeEqual(expected, sig)) return null
   try {
-    const payload = JSON.parse(unb64url(body)) as { u?: string; t?: string; e?: number }
+    const payload = JSON.parse(unb64url(body)) as { u?: string; t?: string; e?: number; j?: string }
     if (!payload.u || payload.t !== 'tg_open') return null
     if (!payload.e || Number(payload.e) < now) return null
-    return { userId: String(payload.u) }
+    return { userId: String(payload.u), jti: String(payload.j || ''), expiresAt: Number(payload.e) }
   } catch {
     return null
   }
@@ -1127,6 +1157,8 @@ async function gradeQuiz(env: Env, cq: any, qid: string, idx: number): Promise<v
 
 /** Any plain message from a linked learner → Iqra's AI backend (credits + BYOK respected). */
 export async function telegramAiReply(env: Env, userId: string, message: string): Promise<string> {
+  let spentSource = ''
+  let spentUser: { id: string; email: string; name: string; via: string; emailVerified: boolean } | null = null
   try {
     const row = await env.DB.prepare('SELECT email, name FROM users WHERE id = ?1').bind(userId).first()
     const s = await summaryOf(env, userId)
@@ -1136,6 +1168,8 @@ export async function telegramAiReply(env: Env, userId: string, message: string)
     if (!spend.ok) {
       return `Bugungi AI Ustoz kreditingiz tugadi. Do‘st taklif qilib +25 kredit oling yoki ertaga qayta yozing.\n${APP_LINK}`
     }
+    spentSource = spend.source
+    spentUser = user
     const [{ openKey }, ai, knowledge] = await Promise.all([import('./vault'), import('./ai'), import('./knowledge')])
     const byok = {
       gemini: (await openKey(env, userId, 'gemini').catch(() => '')) || undefined,
@@ -1161,8 +1195,19 @@ export async function telegramAiReply(env: Env, userId: string, message: string)
       byok,
     })
     const text = str(out.data?.reply ?? out.data?.answer ?? out.data?.message, 1400)
-    return text || `AI Ustoz hozir jim. Birozdan keyin qayta yozing yoki ilovadan davom eting: ${APP_LINK}`
+    if (!text) {
+      // R-4 · the model returned nothing usable: give the learner's turn back.
+      const v7r = await import('./v7')
+      await v7r.refundAiTurn(env, user, spend.source).catch(() => undefined)
+      spentSource = ''
+      return `AI Ustoz hozir jim. Birozdan keyin qayta yozing yoki ilovadan davom eting: ${APP_LINK}`
+    }
+    return text
   } catch {
+    if (spentUser && spentSource) {
+      const v7r = await import('./v7').catch(() => null)
+      await v7r?.refundAiTurn(env, spentUser, spentSource).catch(() => undefined)
+    }
     return `AI Ustoz hozir javob bera olmadi. Bir daqiqadan keyin qayta yozing yoki ilovadan davom eting: ${APP_LINK}`
   }
 }
@@ -1423,6 +1468,15 @@ export async function apiTelegram(request: Request, env: Env, path: string, ctx?
   }
 
   if (path === '/api/telegram/notify' && request.method === 'POST') {
+    const tgGate = await rateLimit(env, `tgnotify:u:${user.id}`, 10, 60_000)
+    if (!tgGate.allowed) {
+      return reply(
+        { ok: false, error: 'rate_limited', retryAfterMs: tgGate.retryAfterMs, message: 'Juda ko‘p Telegram xabari — bir ozdan keyin qayta urinib ko‘ring.' },
+        429,
+        request,
+        { 'Retry-After': String(Math.max(1, Math.ceil(tgGate.retryAfterMs / 1000))) },
+      )
+    }
     const body = await readJson(request)
     const kind = str(body?.kind, 20)
     const sent = await notifyTelegramEvent(env, user.id, kind, body)
@@ -1430,6 +1484,15 @@ export async function apiTelegram(request: Request, env: Env, path: string, ctx?
   }
 
   if (path === '/api/telegram/test' && request.method === 'POST') {
+    const tgGate = await rateLimit(env, `tgnotify:u:${user.id}`, 10, 60_000)
+    if (!tgGate.allowed) {
+      return reply(
+        { ok: false, error: 'rate_limited', retryAfterMs: tgGate.retryAfterMs, message: 'Juda ko‘p Telegram xabari — bir ozdan keyin qayta urinib ko‘ring.' },
+        429,
+        request,
+        { 'Retry-After': String(Math.max(1, Math.ceil(tgGate.retryAfterMs / 1000))) },
+      )
+    }
     const state = await telegramState(env, user.id)
     if (!state.linked) return reply({ ok: false, error: 'not_linked', message: '@iqra_uz_bot hali ulanmagan.' }, 400, request)
     const s = await summaryOf(env, user.id)

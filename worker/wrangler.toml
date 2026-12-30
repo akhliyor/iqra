@@ -1,7 +1,10 @@
 name = "kiip-uzbek-api"
 main = "src/index.ts"
 compatibility_date = "2026-12-01"
-workers_dev = true
+# L-12 · one ingress path only: https://iqra.useclasspilot.com/api/* (Worker route on zone
+# useclasspilot.com). The live bundle has no *.workers.dev URLs, the Telegram webhook is registered
+# on the iqra domain, and cron triggers do not depend on workers_dev.
+workers_dev = false
 
 [[d1_databases]]
 binding = "DB"
@@ -29,7 +32,8 @@ crons = ["0 0 * * *"]
 # Public API + OAuth callbacks live on the Iqra domain: the route
 # `iqra.useclasspilot.com/api/*` → `kiip-uzbek-api` (zone useclasspilot.com) is attached to this
 # Worker in the Cloudflare dashboard → Workers Routes, so users never see *.workers.dev.
-# workers_dev stays on for backwards compatibility with older clients.
+# workers_dev is off (2026-12-30): verified live — /api/health, the Telegram webhook and the OAuth
+# callbacks all answer on https://iqra.useclasspilot.com/api/*.
 
 [vars]
 # Public origin used for OAuth redirect URIs and links (Google/Kakao callbacks, /api/auth/link/start).

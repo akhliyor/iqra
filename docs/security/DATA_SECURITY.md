@@ -156,4 +156,6 @@ Expensive AI results are cached so repeat taps are free and do not reach a provi
 - **Contact form** is not an open relay: it only mails the configured `MAIL_FROM` address, with the
   sender as `Reply-To`.
 - The public certificate page shows only the certificate holder's chosen name/handle and score —
-  an Iqra mock-test record, never an official government or university result.
+  an Iqra mock-test record entered by the learner (`source = 'self'`, `selfReported: true`,
+  `verified: false`), never presented as a server-graded exam or an official government or
+  university result.

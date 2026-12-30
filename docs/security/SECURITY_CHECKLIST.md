@@ -77,6 +77,9 @@ deployed. Tick each item or state why it does not apply. Companion documents:
 - [ ] YouTube embeds (`youtube-nocookie.com`), Telegram Login Widget (`telegram.org` /
       `oauth.telegram.org`), Google/Kakao OAuth redirects, fonts and assets still load.
 - [ ] CORS stays an allowlist (`worker/src/http.ts`); no wildcard, no `*.pages.dev`/`*.workers.dev`.
+- [ ] No inline `<script>` in `index.html` and no `'unsafe-inline'` in the CSP `script-src`.
+- [ ] `worker/wrangler.toml` keeps `workers_dev = false`; the API is reachable only through
+      `https://iqra.useclasspilot.com/api/*`.
 - [ ] Mobile (390 px) and desktop: no clipped footers/buttons or day/night regressions in the area
       you touched; screenshots of important steps for the user.
 

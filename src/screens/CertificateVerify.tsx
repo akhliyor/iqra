@@ -12,6 +12,8 @@ import { KiipLogo } from '../components/KiipLogo'
 export function CertificateVerify({ id, onEnter }: { id: string; onEnter: () => void }) {
   const [cert, setCert] = useState<Certificate | null>(null)
   const [issuer, setIssuer] = useState('')
+  const [selfReported, setSelfReported] = useState(true)
+  const [notice, setNotice] = useState('')
   const [state, setState] = useState<'loading' | 'ok' | 'missing' | 'error'>('loading')
   const [message, setMessage] = useState('')
 
@@ -22,6 +24,8 @@ export function CertificateVerify({ id, onEnter }: { id: string; onEnter: () => 
         if (!alive) return
         setCert(res.certificate)
         setIssuer(res.issuer)
+        setSelfReported(res.selfReported !== false && res.verified !== true)
+        setNotice(res.notice || '')
         setState('ok')
       })
       .catch((e) => {
@@ -55,13 +59,26 @@ export function CertificateVerify({ id, onEnter }: { id: string; onEnter: () => 
 
         {state === 'ok' && cert && (
           <>
-            <div className="mt-6 flex items-center gap-2 rounded-[14px] bg-goodSoft px-3.5 py-3">
-              <ShieldCheck size={18} className="shrink-0 text-good" />
-              <div className="min-w-0">
-                <p className="t-secondary font-bold text-good">Tasdiqlangan sertifikat ✓</p>
-                <p className="t-caption text-good/90">Bu sertifikat ilova bazasida mavjud.</p>
+            {selfReported ? (
+              <div className="mt-6 flex items-center gap-2 rounded-[14px] bg-inset px-3.5 py-3" data-testid="cert-self-reported">
+                <ShieldAlert size={18} className="shrink-0 text-warn" />
+                <div className="min-w-0">
+                  <p className="t-secondary font-bold text-ink">O‘z hisobotidagi sinov natijasi</p>
+                  <p className="t-caption text-ink2">
+                    {notice ||
+                      'Bu yozuv Iqra bazasida mavjud, lekin natijani o‘quvchi o‘zi kiritgan (mock sinov) — server tomonidan tekshirilgan imtihon natijasi emas.'}
+                  </p>
+                </div>
               </div>
-            </div>
+            ) : (
+              <div className="mt-6 flex items-center gap-2 rounded-[14px] bg-goodSoft px-3.5 py-3">
+                <ShieldCheck size={18} className="shrink-0 text-good" />
+                <div className="min-w-0">
+                  <p className="t-secondary font-bold text-good">Tasdiqlangan sertifikat ✓</p>
+                  <p className="t-caption text-good/90">Bu sertifikat ilova bazasida mavjud.</p>
+                </div>
+              </div>
+            )}
 
             <div className="mt-4">
               <CertificateCard certificate={cert} onPrint={printCertificate} />
@@ -87,8 +104,8 @@ export function CertificateVerify({ id, onEnter }: { id: string; onEnter: () => 
             </div>
 
             <p className="t-caption mt-4 text-ink3">
-              Bu — Iqra platformasida tasdiqlangan o‘quv sertifikati. Rasmiy KIIP yoki TOPIK hujjati emas;
-              rasmiy natijalar socinet.go.kr va topik.go.kr da beriladi.
+              Bu — Iqra platformasidagi o‘quv yozuvi: o‘quvchi kiritgan mock sinov natijasi. Rasmiy KIIP yoki TOPIK
+              hujjati emas; rasmiy natijalar socinet.go.kr va topik.go.kr da beriladi.
             </p>
           </>
         )}

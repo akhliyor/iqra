@@ -9,7 +9,7 @@
  * A copy is kept in D1 (`contact_messages`) so a delivery failure never loses what someone wrote.
  */
 import { type Env, newId, normaliseEmail, str } from './lib'
-import { clientIp } from './auth'
+import { clientKey } from './rate'
 import { fail, readJson, reply } from './http'
 import { contactEmail, mailConfigured, sendMail } from './mail'
 
@@ -50,7 +50,8 @@ export async function apiContact(request: Request, env: Env): Promise<Response> 
     )
   }
 
-  const ip = clientIp(request)
+  // Raw IPs are not stored: the rate window and the stored row use the hashed caller key.
+  const ip = await clientKey(request)
   const now = Date.now()
   try {
     const last = await env.DB.prepare('SELECT created_at FROM contact_messages WHERE ip = ?1 ORDER BY created_at DESC LIMIT 1')

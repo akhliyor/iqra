@@ -170,6 +170,8 @@ export function TelegramLoginSheet({
 
   if (typeof document === 'undefined') return null
 
+  const codeSuffix = start?.codeSuffix || (start ? start.code.slice(-4) : '')
+
   return createPortal(
     <AnimatePresence>
       {open && (
@@ -295,8 +297,8 @@ export function TelegramLoginSheet({
 
                   <p className="t-secondary text-ink2">
                     {pick(
-                      'Telegram ochiladi — «Start» tugmasini bosing. Shu oyna o‘zi kirib oladi.',
-                      'Telegram opens — tap «Start». This window signs in by itself.',
+                      `Telegram ochiladi — «Start» tugmasini bosing. Botda shu kod turganini tekshiring: ${codeSuffix}.`,
+                      `Telegram opens — tap «Start». Check the bot shows this code: ${codeSuffix}.`,
                     )}
                   </p>
 
@@ -324,7 +326,7 @@ export function TelegramLoginSheet({
                         )}
                   </p>
                   <p className="num t-caption text-center text-[10px] text-ink3" data-testid="tg-login-code">
-                    {start.code}
+                    …{codeSuffix}
                   </p>
                 </div>
               )}

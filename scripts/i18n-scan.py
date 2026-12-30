@@ -32,7 +32,7 @@ NODE = "/workspace/tools/node/bin"
 CHROME = os.environ.get("CHROME_BIN", "/workspace/tools/bin/chrome-headless-shell")
 PORT = int(os.environ.get("PREVIEW_PORT", "4173"))
 BASE = f"http://127.0.0.1:{PORT}/"
-API = os.environ.get("API_URL", "https://kiip-uzbek-api.allen-ali.workers.dev").rstrip("/")
+API = os.environ.get("API_URL", "https://iqra.useclasspilot.com").rstrip("/")
 
 HANGUL = re.compile(r"[\u1100-\u11FF\u3130-\u318F\uAC00-\uD7A3]")
 LATIN = re.compile(r"[A-Za-z]")

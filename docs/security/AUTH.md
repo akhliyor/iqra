@@ -12,6 +12,8 @@ This document describes the authentication system exactly as implemented in
 | `user_identities` | One row per external sign-in identity: `(provider, provider_user_id) → user_id` for `google`, `kakao`, `telegram`, `email` |
 | `sessions` | Active login sessions: `token` (the HMAC hash — never the raw token), `user_id`, `expires_at` |
 | `email_codes` | Hashed 6-digit codes with attempt counter, expiry, purpose (`login` / `signup` / `link`) and optional browser hash |
+| `auth_codes` | Short-lived (60 s) single-use OAuth codes (hashed) bound to the starting browser's verifier hash |
+| `used_tg_open`, `used_tg_hashes` | One-time records of redeemed `tg_open` token jtis and Telegram Login Widget payload hashes |
 | `auth_attempts` | Failed sign-in / wrong-code counters for the brute-force brake |
 
 The product rule is **one account per person**: a person who signs in first with Telegram and later
@@ -22,20 +24,28 @@ with Google should end up on the same `user_id`, not two accounts. Identities ar
 
 ### 2.1 Email + password
 
-- `POST /api/auth/signup` — validates email and password (minimum 6 characters), refuses an email
-  that already has an account, creates the user with `email_verified = 0`, issues a `signup` 6-digit
-  code by email and returns `{ ok: true, needsVerification: true }`. No session is created yet.
+- `POST /api/auth/signup` — validates email and password (**10–128 characters**, common
+  passwords refused), refuses an email that already has a verified account, and creates the user
+  with `email_verified = 0`; an existing *unverified* row for the same address is deleted and replaced
+  (it can keep no password, handle or referral from an earlier squatted sign-up). It issues a
+  `signup` 6-digit code by email and returns `{ ok: true, needsVerification: true }`. No session is
+  created yet and no `.handle` or invite code is attached until verification.
   Sign-up is capped at **20 requests per hour per IP** (hashed IP, `signup:ip:*` bucket) before any
-  row is written, matching the hourly email-code ceiling.
-- `POST /api/auth/verify-signup` — verifies the 6-digit code, marks the email verified, records the
-  `email` identity, pays any pending referral bonus, opens a session and sets the cookie.
+  row is written, matching the hourly email-code ceiling. Unverified rows older than 48 h are purged
+  by the daily cron.
+- `POST /api/auth/verify-signup` — verifies the 6-digit code, marks the email verified (a row that
+  was parked unverified loses any password, handle and referral chosen before proof), attaches the
+  `.handle` and invite code sent with this request, records the `email` identity, pays any pending
+  referral bonus, opens a session and sets the cookie.
 - `POST /api/auth/verify-resend` — issues a fresh sign-up code; unknown or already-verified
   addresses receive the same generic answer (no account enumeration).
 - `POST /api/auth/signin` — checks the brute-force gate, verifies the password, clears failures on
   success. If the password is right but the address is still unverified, it re-sends a code and
   answers `403 email_not_verified`.
-- Passwords are stored as `pbkdf2$5000$<base64 salt>$<base64 hash>`: PBKDF2-HMAC-SHA-256, 5,000
-  iterations, 16-byte random salt, constant-length comparison of the derived bits.
+- Passwords are stored as `pbkdf2$100000$<base64 salt>$<base64 hash>`: PBKDF2-HMAC-SHA-256,
+  **100,000** iterations (Workers' maximum), 16-byte random salt, constant-length comparison of the
+  derived bits. Legacy `pbkdf2$5000$…` hashes still verify and are **re-hashed at 100,000 on the
+  next successful sign-in**, so no existing account is locked out.
 
 ### 2.2 6-digit email code (passwordless)
 
@@ -63,9 +73,10 @@ Wrong codes count against `auth_attempts` (`kind = 'code'`): **10 failures / 10 
 
 ### 2.3 Google OAuth 2.0
 
-- `GET /api/auth/google` → 302 to `accounts.google.com` with scopes `openid email profile`,
-  `prompt=select_account`, `response_type=code` and a `state` of the form
-  `nonce.base64url(startOrigin)[.linkToken]`.
+- `GET /api/auth/google?v=<verifier>` → 302 to `accounts.google.com` with scopes
+  `openid email profile`, `prompt=select_account`, `response_type=code` and a `state` of the form
+  `nonce.base64url(startOrigin).linkToken.verifierHash`. The browser's random verifier (`v=`) is
+  hashed with `SESSION_SECRET` into the state and never stored server-side in clear.
 - The exact `state` is also stored in an `HttpOnly; SameSite=Lax; Path=/api/auth; Max-Age=600`
   cookie `kiip_oauth_state` (Secure on HTTPS). The callback only proceeds when the query `state`
   equals the cookie value; a missing/mismatched state returns `?auth=state`.
@@ -75,28 +86,40 @@ Wrong codes count against `auth_attempts` (`kind = 'code'`): **10 failures / 10 
   `email_verified` true.
 - `startOrigin` is only accepted when it is in the strict app-origin allowlist (`isAppOrigin`), so
   the state can never be used as an open redirect.
-- On success the callback redirects to `<app>/?auth=ok&token=<session token>` (or `/?linked=google…`
-  in link mode); the SPA stores the token and strips it from the URL.
+- On success the callback redirects to `<app>/?auth=ok&code=<one-time code>` (or `/?linked=google…`
+  in link mode) — **never a session token in the URL**. The code lives in `auth_codes` (hashed,
+  60-second TTL, single use) and is bound to the starting browser's verifier hash; the SPA posts
+  `{ code, verifier }` to `POST /api/auth/code`, which consumes the code atomically, checks the
+  verifier and only then opens the session. A code pasted into another browser fails the check.
 
 ### 2.4 KakaoTalk OAuth 2.0
 
-- `GET /api/auth/kakao` → 302 to Kakao's authorize page (Iqra Kakao app); the same state cookie
-  pattern (`nonce.origin[.linkToken]`).
+- `GET /api/auth/kakao?v=<verifier>` → 302 to Kakao's authorize page (Iqra Kakao app); the same
+  state cookie pattern (`nonce.origin.linkToken.verifierHash`).
 - `GET /api/auth/kakao/callback` checks state against `kiip_oauth_state`, exchanges the code with
   `KAKAO_CLIENT_SECRET` server-side, fetches the Kakao profile, resolves the account and redirects
-  with `?auth=ok&token=…`.
+  with a single-use `?auth=ok&code=…` exchanged exactly like Google via `POST /api/auth/code`.
 
 ### 2.5 Telegram
 
 - `POST /api/auth/telegram` — Telegram Login Widget payload. The signature is verified in constant
   time with HMAC-SHA-256 keyed by `SHA-256(TELEGRAM_BOT_TOKEN)` over the sorted `key=value` fields;
-  the auth date must be fresh.
-- `POST /api/auth/telegram-init` + `GET /api/auth/telegram-poll` — one-tap sign-in by deep link:
-  the app creates a one-time `login_…` code, opens `t.me/iqra_uz_bot?start=<code>`; when the bot
-  confirms the code, the pending poll returns the session token exactly once.
+  the auth date must be fresh (**10 minutes**, `TELEGRAM_MAX_AGE_SECONDS = 600`) and the payload
+  hash is accepted **once** inside the replay window (`used_tg_hashes`).
+- `POST /api/auth/telegram-init { browser }` + `GET /api/auth/telegram-poll?code=…&browser=…` —
+  one-tap sign-in by deep link: the app creates a one-time `login_…` code (POST only, 10 per hour
+  per IP), opens `t.me/iqra_uz_bot?start=<code>`; when the bot confirms the code, the pending poll
+  returns the session token exactly once. The code is **bound to the requesting browser**
+  (`telegram_login_codes.browser_hash = SHA-256(SESSION_SECRET : "browser" : nonce)`), lives
+  **3 minutes**, and another browser's poll is refused with `401 wrong_browser` — so a deep link
+  sent to a victim's Telegram cannot hand the session to whoever polled the code. The last 4
+  characters of the code are shown in the sheet and in the bot's reply for comparison.
 - `POST /api/auth/tg-open` — the bot's "Open Iqra" keyboard button carries a signed
-  `?tg_open=<token>` (payload `{ u: userId, t: 'tg_open', e: expiry }` signed with
-  `HMAC(linkSecret, "tg_open:" + body)`, TTL **60 minutes**). The app posts it once for a session.
+  `?tg_open=<token>` (payload `{ u: userId, t: 'tg_open', e: expiry, j: jti }` signed with
+  `HMAC(linkSecret, "tg_open:" + body)`, TTL **60 minutes**). The app posts it once for a session;
+  the `jti` is recorded in `used_tg_open`, so the token is single-use and cannot open a second
+  session. If the browser already holds a valid session for a different account, the app keeps
+  that session instead of silently switching accounts.
 
 ### 2.6 Passwordless one-tap email link (inside the app)
 
@@ -106,9 +129,11 @@ Wrong codes count against `auth_attempts` (`kind = 'code'`): **10 failures / 10 
 ## 3. Sessions
 
 - `openSession(env, userId)` creates a 32-byte (256-bit) random token (base64url) and stores only
-  `sessions.token = HMAC-SHA256(SESSION_SECRET, token)` in D1 with a **30-day** expiry. If
-  `SESSION_SECRET` is absent the stored id falls back to `SHA-256(token)`; lookups try the HMAC form
-  first and then the legacy SHA-256 form so sessions opened before v5 keep working.
+  `sessions.token = HMAC-SHA256(SESSION_SECRET, token)` in D1 with a **30-day** expiry.
+  `SESSION_SECRET` is required: auth routes fail closed with `503 server_not_configured` when it is
+  missing (there is no fallback constant). Lookups try the HMAC form first and then the legacy
+  plain `SHA-256(token)` form **only for rows created before 2026-12-21** (pre-PR#13 sessions still
+  work until their 30-day expiry; no new legacy row can be created).
 - The client may send the token as `Authorization: Bearer <token>` or use the cookie. Every
   signed-in request calls `sessionUser(request, env)`, which returns the row joined to `users` and
   deletes expired rows on sight.
@@ -173,7 +198,10 @@ payouts.
   and written with the session user.
 - The public certificate route `GET /api/certificates/:id` is readable by design (it is what a
   scanned QR code opens) and returns only the certificate's own fields — recipient name/handle,
-  exam type, title, score and date — never an email, session or account record.
+  exam type, title, score and date — never an email, session or account record. Certificates hold
+  the learner's **own mock-test result** (`source = 'self'`, `selfReported: true`, `verified:
+  false`, `verification: 'self_reported_mock'`): the QR page states plainly that the score was
+  entered by the learner and is not a server-graded exam or an official KIIP/TOPIK result.
 - Any endpoint that performs a costly or write-heavy action has a D1 rate-limit gate (see
   `DATA_SECURITY.md` §6): AI turns, OCR, TTS cache misses, BYOK key tests, sync, sign-up.
 
@@ -187,13 +215,13 @@ compared case-insensitively; demo accounts are refused with `403 demo_account`).
 2. Deletes D1 rows for the user across: `sessions`, `user_state`, `placements`, `vault_keys`,
    `ai_threads`, `user_files`, `social_stories`, `social_likes`, `social_comments`, `social_posts`,
    `social_follows`, `certificates`, `agent_history`, `user_stats`, `user_identities`,
-   `newsletter_sends`, `user_book_progress`, `user_book_highlights`, `user_book_notes`,
+   `newsletter_sends`, `auth_codes`, `user_book_progress`, `user_book_highlights`, `user_book_notes`,
    `user_uploaded_pdfs`.
 3. Deletes child rows keyed indirectly: `ai_messages` (by user or thread), comments/likes on the
    user's posts, `book_ai_cache` rows for `pdf:<userId>:%`, `social_follows`, `social_blocks`,
    `friend_nudges`, `social_reports`, and rows keyed by email / user id: `email_codes`,
-   `contact_messages`, `telegram_login_codes`, `auth_attempts`, `api_rate_limits`
-   (`bucket_key LIKE '%:<userId>'`).
+   `contact_messages`, `telegram_login_codes`, `auth_attempts` (for the primary **and every linked
+   email identity**), `api_rate_limits` (`bucket_key LIKE '%:<userId>'`).
 4. Deletes the `users` row itself. If that delete fails the API answers `500 delete_failed`; a
    successful deletion clears the `kiip_sid` cookie and reports counts of removed rows and files.
 
@@ -202,6 +230,7 @@ There is no soft-delete flag and nothing is anonymised and kept.
 ## 9. Environment secrets used by auth
 
 Set with `wrangler secret put` (never in git): `SESSION_SECRET` (session id HMAC, OAuth/link HMAC
-key, code hashing), `KEY_ENCRYPTION_KEY` (BYOK vault), `GOOGLE_CLIENT_SECRET`, `KAKAO_CLIENT_SECRET`,
+key, code hashing, browser/verifier hashes — **required**; auth fails closed without it),
+`KEY_ENCRYPTION_KEY` (BYOK vault), `GOOGLE_CLIENT_SECRET`, `KAKAO_CLIENT_SECRET`,
 `TELEGRAM_BOT_TOKEN`, `BREVO_API_KEY` or `RESEND_API_KEY`, `MAIL_FROM`. `GOOGLE_CLIENT_ID`,
 `APP_BASE_URL` and the Kakao app ID are public identifiers kept in `worker/wrangler.toml [vars]`.

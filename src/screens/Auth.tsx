@@ -150,7 +150,11 @@ export function AuthGate({
   const kakaoReady = config?.kakaoEnabled !== false
 
   const canSubmitPassword = useMemo(
-    () => /\S+@\S+\.\S+/.test(email) && password.length >= 6 && (!signup || name.trim().length > 0),
+    () =>
+      /\S+@\S+\.\S+/.test(email) &&
+      password.length >= (signup ? 10 : 1) &&
+      password.length <= 128 &&
+      (!signup || name.trim().length > 0),
     [email, password, signup, name],
   )
 
@@ -508,7 +512,7 @@ export function AuthGate({
               className="t-body h-[52px] w-full rounded-[14px] border border-hairline bg-card px-4 text-ink placeholder:text-ink3 focus:border-accent"
             />
           </Field>
-          <Field label="Parol" hint="kamida 6 belgi">
+          <Field label="Parol" hint={signup ? 'kamida 10 belgi' : undefined}>
             <div className="relative">
               <input
                 value={password}

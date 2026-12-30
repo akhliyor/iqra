@@ -24,8 +24,8 @@ import time
 import urllib.error
 import urllib.request
 
-API = os.environ.get("API_URL", "https://kiip-uzbek-api.allen-ali.workers.dev").rstrip("/")
-ACCOUNT = "de73aec6d2ef019c46bf2406deb3f538"
+API = os.environ.get("API_URL", "https://iqra.useclasspilot.com").rstrip("/")
+ACCOUNT = os.environ.get("CF_ACCOUNT_ID", "")
 BUCKET = "kiip-uzbek-uploads"
 TOKEN = os.environ.get("CLOUDFLARE_API_TOKEN", "")
 NODE = "/workspace/tools/node/bin"

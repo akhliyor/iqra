@@ -11,7 +11,7 @@
  * GOOGLE_CLIENT_ID/SECRET, BREVO_API_KEY/MAIL_FROM — every one of them optional, and the app degrades
  * with a clear answer when one is missing (see GET /api/health and GET /api/auth/config).
  */
-import { type Env, FILE_QUOTA_BYTES, MAX_FILE_BYTES, b64url, normaliseEmail, str, strList, newId, unb64url } from './lib'
+import { type Env, FILE_QUOTA_BYTES, MAX_AGENT_BODY, MAX_FILE_BYTES, b64url, normaliseEmail, str, strList, newId, unb64url, sha256hex } from './lib'
 import {
   OAUTH_STATE_COOKIE,
   adoptRealEmail,
@@ -19,6 +19,8 @@ import {
   baseUrlOf,
   buildKakaoAuthUrl,
   clearAuthFailures,
+  consumeTelegramHash,
+  consumeTelegramOpenJti,
   noteAuthFailure,
   buildAuthUrl,
   clientIp,
@@ -32,6 +34,7 @@ import {
   googleConfigured,
   identitiesOf,
   isGhostAccountById,
+  issueAuthCode,
   issueEmailCode,
   kakaoClientId,
   kakaoConfigured,
@@ -42,10 +45,14 @@ import {
   makeLinkToken,
   mergeAccountInto,
   markEmailVerified,
+  oauthVerifierHash,
   openSession,
   parseLinkToken,
+  passwordPolicyError,
   placementOf,
   recordIdentity,
+  redeemAuthCode,
+  requireSecret,
   resolveIdentity,
   sessionCookie,
   sessionUser,
@@ -57,6 +64,7 @@ import {
   verifyEmailCode,
   verifyTelegramAuth,
 } from './auth'
+import { studioVideoById, videoUnitById } from './videoCatalogue'
 import { apiPublicChat } from './publicChat'
 import { apiWriting } from './writing'
 import { apiTelegram, parseTelegramOpenToken, runNewsletterCron, telegramLoginInit, telegramLoginTake, telegramState } from './telegramBot'
@@ -102,6 +110,7 @@ import {
   creditsExhaustedBody,
   ensureHandle,
   identityOf,
+  refundAiTurn,
   spendAiTurn,
   claimHandle,
   grantWelcome,
@@ -199,7 +208,11 @@ async function apiAuth(request: Request, env: Env, path: string): Promise<Respon
     const password = typeof body?.password === 'string' ? body.password : ''
     const name = str(body?.name, 40)
     if (!email) return fail(400, 'bad_email', 'Enter a valid email address.', request)
-    if (password.length < 6) return fail(400, 'weak_password', 'Password needs at least 6 characters.', request)
+    const policy = passwordPolicyError(password)
+    if (policy === 'password_too_long') {
+      return fail(400, 'password_too_long', 'Password must be at most 128 characters.', request)
+    }
+    if (policy) return fail(400, 'weak_password', 'Use at least 10 characters — avoid common passwords.', request)
     /* Same ceiling as the hourly code cap, applied before a row exists: without it a script could
        keep creating unverified users after the mailbox quota was spent. */
     const signupGate = await rateLimit(env, `signup:ip:${await clientKey(request)}`, 20, 3_600_000)
@@ -213,13 +226,10 @@ async function apiAuth(request: Request, env: Env, path: string): Promise<Respon
     const res = await signUpWithPassword(env, email, password, name)
     if (!res.ok) return fail(409, 'email_taken', 'That email already has an account.', request)
     /*
-     * v7: the account gets a unique .handle it can share, and remembers who invited it. The handle the
-     * form asked for wins when it is free; otherwise one is derived from the name and made unique.
+     * v7 (hardening 2026-12-30): a chosen .handle and an invite code are NOT attached until the
+     * address is proved (`/api/auth/verify-signup`) — an unverified row must not squat handles or
+     * collect referrals. The handle/ref travel with the verification request instead.
      */
-    const wanted = String(body?.handle ?? '').trim()
-    if (wanted) await claimHandle(env, res.user.id, wanted).catch(() => undefined)
-    await ensureHandle(env, res.user.id, name, email).catch(() => '')
-    await attachReferral(env, res.user.id, body?.ref).catch(() => false)
     /*
      * No session yet: the account exists but proves nothing until the 6-digit code from the mailbox
      * is entered. POST /api/auth/verify-signup finishes the sign-up and only then sets the cookie.
@@ -287,6 +297,11 @@ async function apiAuth(request: Request, env: Env, path: string): Promise<Respon
     await clearAuthFailures(env, 'code', email, clientIp(request))
     await markEmailVerified(env, row.id)
     await recordIdentity(env, String(row.id), 'email', email, email, String(row.name || ''))
+    // v7 · the .handle and the invite code attach only now that the address is proved (L-7).
+    const wantedHandle = String(body?.handle ?? '').trim()
+    if (wantedHandle) await claimHandle(env, row.id, wantedHandle).catch(() => undefined)
+    await ensureHandle(env, row.id, String(row.name || ''), email).catch(() => '')
+    await attachReferral(env, row.id, body?.ref).catch(() => false)
     // The invited account is proven now: this is the moment the referral pays out — once.
     await creditPendingReferral(env, row.id).catch(() => false)
     const user = { id: row.id, email: row.email, name: row.name }
@@ -477,6 +492,23 @@ async function apiAuth(request: Request, env: Env, path: string): Promise<Respon
         request,
       )
     }
+    // Single-use: a verified Login Widget payload (hash) is accepted once inside its replay window.
+    const hashUsed = await consumeTelegramHash(
+      env,
+      String(raw?.hash ?? ''),
+      checked.user.authDate * 1000 + 86_400_000,
+    )
+    if (hashUsed === 'replay') {
+      return reply(
+        {
+          ok: false,
+          error: 'telegram_replayed',
+          message: 'Bu Telegram tasdiqi allaqachon ishlatilgan — «Telegram bilan kirish» ni qayta bosing.',
+        },
+        401,
+        request,
+      )
+    }
     // #10714 · a signed-in browser signing in with Telegram attaches it to the active account
     // (a provider-only ghost is folded in, a real other account refuses cleanly).
     const active = await sessionUser(request, env).catch(() => null)
@@ -513,27 +545,42 @@ async function apiAuth(request: Request, env: Env, path: string): Promise<Respon
    * The browser asks for a one-time code (init), opens t.me/iqra_uz_bot?start=login_<code> so
    * Telegram Desktop / iOS opens the bot natively, and polls until the webhook has completed the
    * session. No phone number is ever typed in the browser. */
-  if (path === '/api/auth/telegram-init' && (request.method === 'POST' || request.method === 'GET')) {
+  if (path === '/api/auth/telegram-init') {
+    // POST only (L-8): a state-changing write must not be triggerable by an <img> tag.
+    if (request.method !== 'POST') return fail(405, 'method_not_allowed', 'Use POST.', request)
     if (!env.TELEGRAM_BOT_TOKEN) {
       return fail(503, 'telegram_not_configured', 'Telegram sign-in is not configured on this server.', request)
     }
+    const initGate = await rateLimit(env, `tginit:ip:${await clientKey(request)}`, 10, 3_600_000)
+    if (!initGate.allowed) return rateLimitReply(request, initGate.retryAfterMs)
+    const body = await readJson(request)
+    // The code is bound to the browser that requested it (H-2): poll must present the same nonce.
+    const browser = str(body?.browser, 80)
+    if (!browser) return fail(400, 'bad_browser', 'A browser nonce is required.', request)
     try {
       // #10714 · remember the signed-in account so the bot webhook attaches Telegram to it.
       const active = await sessionUser(request, env).catch(() => null)
-      const start = await telegramLoginInit(env, active?.id ?? null)
+      const start = await telegramLoginInit(env, active?.id ?? null, browser)
       return reply({ ok: true, ...start }, 200, request)
-    } catch {
+    } catch (error) {
+      if (String(error instanceof Error ? error.message : error) === 'session_secret_missing') throw error
       return fail(503, 'telegram_login_unavailable', 'Telegram ilovasi orqali kirish hozir mavjud emas — pastdagi Telegram Web dan foydalaning.', request)
     }
   }
 
   if (path === '/api/auth/telegram-poll' && request.method === 'GET') {
-    const code = str(new URL(request.url).searchParams.get('code'), 80)
+    const pollUrl = new URL(request.url)
+    const code = str(pollUrl.searchParams.get('code'), 80)
+    const browser = str(pollUrl.searchParams.get('browser'), 80)
     let taken: Awaited<ReturnType<typeof telegramLoginTake>>
     try {
-      taken = await telegramLoginTake(env, code)
-    } catch {
+      taken = await telegramLoginTake(env, code, browser)
+    } catch (error) {
+      if (String(error instanceof Error ? error.message : error) === 'session_secret_missing') throw error
       return reply({ ok: true, status: 'pending' }, 200, request)
+    }
+    if (taken.status === 'wrong_browser') {
+      return fail(401, 'wrong_browser', 'This Telegram login code belongs to another browser.', request)
     }
     if (taken.status !== 'done') return reply({ ok: true, status: taken.status }, 200, request)
     const row = await env.DB.prepare('SELECT id, email, name FROM users WHERE id = ?1').bind(taken.userId).first()
@@ -567,6 +614,11 @@ async function apiAuth(request: Request, env: Env, path: string): Promise<Respon
     const parsed = raw ? await parseTelegramOpenToken(env, raw) : null
     if (!parsed) {
       return fail(401, 'tg_open_invalid', 'Kirish havolasi eskirgan — botda «🌐 Iqra\'ni ochish» tugmasini qayta bosing.', request)
+    }
+    // One-time: a forwarded or leaked ?tg_open= link cannot open a second session.
+    const fresh = await consumeTelegramOpenJti(env, parsed.jti, parsed.expiresAt)
+    if (!fresh) {
+      return fail(401, 'tg_open_used', 'Bu kirish havolasi allaqachon ishlatilgan — botda «🌐 Iqra\'ni ochish» tugmasini qayta bosing.', request)
     }
     const row = await env.DB.prepare('SELECT id, email, name FROM users WHERE id = ?1').bind(parsed.userId).first()
     if (!row) {
@@ -609,8 +661,12 @@ async function apiAuth(request: Request, env: Env, path: string): Promise<Respon
       const active = await sessionUser(request, env).catch(() => null)
       if (active) linkPart = await makeLinkToken(linkSecret(env), active.id, 'kakao')
     }
-    // nonce.originB64[.linkToken] — the link token carries a «~» between body and signature, never a dot
-    const state = `${nonce}.${startOrigin ? b64url(startOrigin) : ''}${linkPart ? `.${linkPart}` : ''}`
+    // The browser that started the redirect stored a random verifier (v=); its hash rides in the
+    // state so the callback's one-time auth code can only be exchanged by that same browser.
+    const verifierK = str(new URL(request.url).searchParams.get('v'), 128)
+    const vhashK = verifierK ? await oauthVerifierHash(requireSecret(env), verifierK) : ''
+    // nonce.originB64.linkPart.verifierHash — a link token carries «~», never a dot.
+    const state = `${nonce}.${startOrigin ? b64url(startOrigin) : ''}.${linkPart}.${vhashK}`
     const secure = new URL(request.url).protocol === 'https:' ? ' Secure' : ''
     return new Response(null, {
       status: 302,
@@ -625,10 +681,11 @@ async function apiAuth(request: Request, env: Env, path: string): Promise<Respon
   if (path === '/api/auth/kakao/callback' && request.method === 'GET') {
     if (!kakaoConfigured(env)) return fail(503, 'kakao_not_configured', 'Kakao sign-in is not configured on this server.', request)
     const url = new URL(request.url)
-    // state = nonce.originB64[.linkToken]
+    // state = nonce.originB64.linkPart.verifierHash
     const stateParts = String(url.searchParams.get('state') || '').split('.')
     const originPart = stateParts[1] || ''
     const linkPart = stateParts[2] || ''
+    const vhashKakao = stateParts[3] || ''
     const startedAt = (() => {
       if (!originPart) return ''
       try {
@@ -684,8 +741,9 @@ async function apiAuth(request: Request, env: Env, path: string): Promise<Respon
       const { user } = await resolveIdentity(env, 'kakao', identity.id, { name: identity.name })
       await ensureHandle(env, user.id, user.name, user.email).catch(() => '')
       await creditPendingReferral(env, user.id).catch(() => false)
-      const token = await openSession(env, user.id)
-      const to = new URL(`/?auth=ok&token=${encodeURIComponent(token)}`, appBase)
+      // One-time, verifier-bound auth code instead of putting the session token in the URL (M-1).
+      const authCode = await issueAuthCode(env, user.id, vhashKakao)
+      const to = new URL(`/?auth=ok&code=${encodeURIComponent(authCode)}`, appBase)
       return new Response(null, {
         status: 302,
         headers: {
@@ -731,8 +789,12 @@ async function apiAuth(request: Request, env: Env, path: string): Promise<Respon
       const active = await sessionUser(request, env).catch(() => null)
       if (active) linkPart = await makeLinkToken(linkSecret(env), active.id, 'google')
     }
-    // nonce.originB64[.linkToken] — link tokens use «~» between body and signature, never a dot
-    const state = `${nonce}.${startOrigin ? b64url(startOrigin) : ''}${linkPart ? `.${linkPart}` : ''}`
+    // The browser's own verifier (v=) is hashed into the state; the callback's one-time auth code
+    // can only be exchanged by the same browser (M-1: no session token in the redirect URL).
+    const verifierG = str(new URL(request.url).searchParams.get('v'), 128)
+    const vhashG = verifierG ? await oauthVerifierHash(requireSecret(env), verifierG) : ''
+    // nonce.originB64.linkPart.verifierHash — link tokens use «~» between body and signature, never a dot
+    const state = `${nonce}.${startOrigin ? b64url(startOrigin) : ''}.${linkPart}.${vhashG}`
     const secure = new URL(request.url).protocol === 'https:' ? ' Secure' : ''
     return new Response(null, {
       status: 302,
@@ -747,10 +809,11 @@ async function apiAuth(request: Request, env: Env, path: string): Promise<Respon
   if (path === '/api/auth/google/callback' || path === '/api/auth/callback/google') {
     if (!googleConfigured(env)) return fail(503, 'google_oauth_not_configured', 'Google sign-in is not configured on this server.', request)
     const url = new URL(request.url)
-    // state = nonce.originB64[.linkToken]
+    // state = nonce.originB64.linkPart.verifierHash
     const stateParts = String(url.searchParams.get('state') || '').split('.')
     const originPart = stateParts[1] || ''
     const linkPart = stateParts[2] || ''
+    const vhashGoogle = stateParts[3] || ''
     const startedAt = (() => {
       if (!originPart) return ''
       try {
@@ -800,10 +863,10 @@ async function apiAuth(request: Request, env: Env, path: string): Promise<Respon
       const { user } = await resolveIdentity(env, 'google', id.sub, { email: id.email, name: id.name, verifiedEmail: true })
       await ensureHandle(env, user.id, user.name, id.email).catch(() => '')
       await creditPendingReferral(env, user.id).catch(() => false)
-      const token = await openSession(env, user.id)
-      // The token goes back in the query string as well: the app stores it in localStorage and the
-      // cookie is only a convenience on the API origin.
-      const to = new URL(`/?auth=ok&token=${encodeURIComponent(token)}`, appBase)
+      // The redirect carries a short-lived single-use code (60 s), NOT the session token (M-1).
+      // The app exchanges it with POST /api/auth/code plus the verifier only this browser holds.
+      const authCode = await issueAuthCode(env, user.id, vhashGoogle)
+      const to = new URL(`/?auth=ok&code=${encodeURIComponent(authCode)}`, appBase)
       return new Response(null, {
         status: 302,
         headers: {
@@ -814,6 +877,40 @@ async function apiAuth(request: Request, env: Env, path: string): Promise<Respon
     } catch {
       return back('exchange')
     }
+  }
+
+  /* ── One-time OAuth code exchange (M-1) ──────────────────────────────────
+   * Google/Kakao callbacks redirect with ?code=<random> instead of ?token=<session>. The SPA posts
+   * the code together with the verifier only the starting browser stored; the server checks the
+   * verifier hash, consumes the code atomically and only then opens the session. */
+  if (path === '/api/auth/code' && request.method === 'POST') {
+    const body = await readJson(request)
+    const code = str(body?.code, 200)
+    const verifier = str(body?.verifier, 200)
+    const badCode = () =>
+      fail(401, 'bad_code', 'Kirish kodi noto‘g‘ri yoki eskirgan — qaytadan kirib ko‘ring.', request)
+    if (!code || !verifier) return badCode()
+    const userId = await redeemAuthCode(env, code, verifier)
+    if (!userId) return badCode()
+    const row = await env.DB.prepare('SELECT id, email, name FROM users WHERE id = ?1').bind(userId).first()
+    if (!row) return badCode()
+    const user = { id: String(row.id), email: String(row.email), name: String(row.name) }
+    const identity = await identityOf(env, { ...user, via: '', emailVerified: true })
+    const token = await openSession(env, user.id)
+    return reply(
+      {
+        ok: true,
+        token,
+        user: { ...user, handle: identity.display },
+        handle: identity.display,
+        emailVerified: true,
+        credits: await creditState(env, { ...user, via: '', emailVerified: true }),
+        placement: await placementOf(env, user.id),
+      },
+      200,
+      request,
+      sessionCookie(token, request),
+    )
   }
 
   /* ── 6-digit email code ── */
@@ -1218,12 +1315,14 @@ async function apiSync(request: Request, env: Env): Promise<Response> {
 
 async function apiVideoAi(request: Request, env: Env): Promise<Response> {
   const body = await readJson(request)
-  const videoId = str(body?.videoId, 40)
-  const title = str(body?.title, 200)
-  const unit = str(body?.unit, 20)
+  // L-2 · only a video from the shipped catalogue is allowed, and the title comes from that
+  // catalogue (not from the request), so the shared 45-day guide cache cannot be poisoned.
+  const knownUnit = videoUnitById(str(body?.videoId, 40))
+  if (!knownUnit) return fail(400, 'bad_request', 'Unknown videoId', request)
+  const videoId = knownUnit.unit
+  const title = knownUnit.title
+  const unit = knownUnit.unit
   const level = str(body?.level, 40) || '초급2 → 중급1'
-  if (!videoId) return fail(400, 'bad_request', 'videoId is required', request)
-  if (!title) return fail(400, 'bad_request', 'title is required', request)
 
   const cached = await env.DB.prepare('SELECT guide_json, model, updated_at FROM video_guides WHERE video_id = ?1')
     .bind(videoId)
@@ -1286,7 +1385,8 @@ async function apiVideoAi(request: Request, env: Env): Promise<Response> {
   }
 
   if (!guide) {
-    return reply({ ok: false, error: 'ai_bad_output', message: 'The model returned an unusable guide.', detail: lastFailure }, 502, request)
+    console.error('video_ai_failed', lastFailure.slice(0, 200))
+    return reply({ ok: false, error: 'ai_bad_output', message: 'The model returned an unusable guide.' }, 502, request)
   }
 
   const now = Date.now()
@@ -1316,17 +1416,22 @@ async function apiVideoAi(request: Request, env: Env): Promise<Response> {
 
 async function apiStudioPack(request: Request, env: Env): Promise<Response> {
   const body = await readJson(request)
-  const videoId = str(body?.videoId, 40)
+  // L-3 · validate against the shipped Video Studio catalogue: known id, matching YouTube id and a
+  // server-side title — the 30-day shared pack cache cannot be seeded from arbitrary input.
+  const knownStudio = studioVideoById(str(body?.videoId, 40))
+  if (!knownStudio) return fail(400, 'bad_request', 'Unknown videoId', request)
+  const videoId = knownStudio.id
   const lang: StudioPackLang = str(body?.lang, 4).toLowerCase() === 'en' ? 'en' : 'uz'
-  if (!videoId || !/^[a-z0-9_-]{1,40}$/i.test(videoId)) return fail(400, 'bad_request', 'videoId is required', request)
 
   const rawVideo = body?.video && typeof body.video === 'object' ? body.video : {}
   const yt = str(rawVideo.yt, 20)
-  if (!/^[A-Za-z0-9_-]{6,20}$/.test(yt)) return fail(400, 'bad_request', 'a valid YouTube video id is required', request)
+  if (!/^[A-Za-z0-9_-]{6,20}$/.test(yt) || yt !== knownStudio.yt) {
+    return fail(400, 'bad_request', 'a valid YouTube video id is required', request)
+  }
 
   const clean = (v: unknown, n: number) => str(v, n).replace(/\s+/g, ' ').trim()
-  const titleUz = clean(rawVideo.title_uz, 200)
-  const titleEn = clean(rawVideo.title_en, 200)
+  const titleUz = clean(knownStudio.title_uz, 200)
+  const titleEn = clean(knownStudio.title_en, 200)
   const title = lang === 'en' ? titleEn || titleUz : titleUz || titleEn
   if (!title) return fail(400, 'bad_request', 'title is required', request)
 
@@ -1430,7 +1535,8 @@ async function apiStudioPack(request: Request, env: Env): Promise<Response> {
   }
 
   if (!pack) {
-    return reply({ ok: false, error: 'ai_bad_output', message: 'The model returned an unusable study pack.', detail: lastFailure }, 502, request)
+    console.error('studio_pack_failed', lastFailure.slice(0, 200))
+    return reply({ ok: false, error: 'ai_bad_output', message: 'The model returned an unusable study pack.' }, 502, request)
   }
 
   const now = Date.now()
@@ -1457,7 +1563,10 @@ function koFieldSafe(v: unknown, max: number): string {
 /* ── the connected agent ─────────────────────────────────────────────────── */
 
 async function apiAgent(request: Request, env: Env): Promise<Response> {
-  const body = await readJson(request)
+  // R-1 · resolve the caller BEFORE parsing the body: a signed-in learner may attach files up to
+  // 4 MB each / 12 MB total (≈16 MB of base64 JSON), while guests keep the 400 KB cap.
+  const user = await sessionUser(request, env).catch(() => null)
+  const body = await readJson(request, user ? MAX_AGENT_BODY : undefined)
   const message = str(body?.message, 1200)
   const parsed = parseAttachments(body?.attachments)
   if (!parsed.ok) {
@@ -1475,7 +1584,6 @@ async function apiAgent(request: Request, env: Env): Promise<Response> {
   const appContext = body?.appContext && typeof body.appContext === 'object' ? body.appContext : {}
   const history = Array.isArray(body?.history) ? body.history.slice(-6) : []
   const lang: 'en' | 'uz' = body?.lang === 'en' ? 'en' : 'uz'
-  const user = await sessionUser(request, env).catch(() => null)
   const blocked = await aiAbuseGate(request, env, user, 'agent', {
     user: [60, 10 * MINUTE_MS],
     ip: [6, 10 * MINUTE_MS],
@@ -1491,10 +1599,12 @@ async function apiAgent(request: Request, env: Env): Promise<Response> {
    * account gets a 402 that carries the referral link instead of an answer.
    */
   let credits: Awaited<ReturnType<typeof creditState>> | null = null
+  let spendSource: 'daily' | 'bonus' | 'unlimited' | '' = ''
   if (user) {
     const spend = await spendAiTurn(env, user)
     if (!spend.ok) return reply(creditsExhaustedBody(spend.state), 402, request)
     credits = spend.state
+    spendSource = spend.source
   }
 
   /*
@@ -1578,15 +1688,21 @@ async function apiAgent(request: Request, env: Env): Promise<Response> {
       byok,
     })
   } catch (error) {
+    // R-4 · a failed model call must not cost the learner a turn.
+    if (user && credits) await refundAiTurn(env, user, spendSource)
+    console.error('agent_ai_failed', String(error).slice(0, 200))
     return reply(
-      { ok: false, error: 'ai_unavailable', message: 'AI Ustoz is not answering right now.', detail: String(error).slice(0, 200) },
+      { ok: false, error: 'ai_unavailable', message: 'AI Ustoz is not answering right now.' },
       502,
       request,
     )
   }
 
   const text = str(out.data?.reply ?? out.data?.answer ?? out.data?.message, 1400)
-  if (!text) return reply({ ok: false, error: 'ai_bad_output', message: 'Empty answer.' }, 502, request)
+  if (!text) {
+    if (user && credits) await refundAiTurn(env, user, spendSource)
+    return reply({ ok: false, error: 'ai_bad_output', message: 'Empty answer.' }, 502, request)
+  }
   const actions = normaliseActions(out.data?.actions)
   /* The pages the answer was allowed to rely on, so the app can show them under the reply. */
   const sources = [
@@ -1811,7 +1927,7 @@ async function apiDialogue(request: Request, env: Env): Promise<Response> {
   }
 
   return reply(
-    { ok: false, error: 'ai_unavailable', message: 'AI Ustoz is not answering right now.', detail: lastFailure },
+    { ok: false, error: 'ai_unavailable', message: 'AI Ustoz is not answering right now.' },
     502,
     request,
   )
@@ -2005,6 +2121,11 @@ async function apiFiles(request: Request, env: Env, path: string): Promise<Respo
     if (request.method === 'POST') {
       const type = request.headers.get('content-type') || ''
       if (!type.includes('multipart/form-data')) return fail(415, 'bad_content_type', 'Send the file as multipart/form-data.', request)
+      // L-13 · refuse an oversized body from its Content-Length before parsing multipart into memory.
+      const declaredLength = Number(request.headers.get('content-length') || 0)
+      if (declaredLength > MAX_FILE_BYTES + 2 * 1024 * 1024) {
+        return fail(413, 'file_too_large', `Each file must be ${Math.round(MAX_FILE_BYTES / 1024 / 1024)} MB or smaller.`, request)
+      }
       let form: FormData
       try {
         form = await request.formData()
@@ -2144,7 +2265,6 @@ async function health(request: Request, env: Env): Promise<Response> {
       ai: env.AI ? 'bound' : 'missing',
       r2: env.UPLOADS ? 'bound' : 'missing',
       storageQuotaBytes: FILE_QUOTA_BYTES,
-      model: env.AI_MODEL ?? null,
       gemini: env.GEMINI_API_KEY ? 'configured' : 'missing',
       upstage: env.UPSTAGE_API_KEY ? 'configured' : 'missing',
       documentParse: env.UPSTAGE_API_KEY ? 'upstage' : 'missing',
@@ -2153,13 +2273,36 @@ async function health(request: Request, env: Env): Promise<Response> {
       telegramSignIn: env.TELEGRAM_BOT_TOKEN ? 'configured' : 'missing',
       kakaoSignIn: env.KAKAO_CLIENT_SECRET ? 'configured' : 'missing',
       mail: mailConfigured(env) ? `configured (${mailProvider(env)})` : 'missing',
-      sessionSecret: env.SESSION_SECRET ? 'configured' : 'missing',
+      sessionSecret: env.SESSION_SECRET ? (env.SESSION_SECRET.length < 32 ? 'weak' : 'configured') : 'missing',
       keyVault: vaultConfigured(env) ? 'configured' : 'missing',
-      tts: 'edge-neural (uz-UZ-SardorNeural) + google-translate',
+      tts: 'configured',
     },
     200,
     request,
   )
+}
+
+/* ── daily housekeeping (cron) ────────────────────────────────────────────── */
+
+/**
+ * Purge rows that have no reason to outlive their window: unverified sign-ups older than 48 h
+ * (H-1 / L-7: nobody keeps a parked row or a squatted handle forever) and expired one-time tokens.
+ * Never throws — housekeeping must not stop the newsletter cron.
+ */
+export async function runMaintenance(env: Env, now = Date.now()): Promise<void> {
+  const stale = now - 48 * 3_600_000
+  await env.DB.prepare('DELETE FROM user_identities WHERE user_id IN (SELECT id FROM users WHERE email_verified = 0 AND created_at < ?1)')
+    .bind(stale)
+    .run()
+    .catch(() => undefined)
+  await env.DB.prepare('DELETE FROM users WHERE email_verified = 0 AND created_at < ?1')
+    .bind(stale)
+    .run()
+    .catch(() => undefined)
+  await env.DB.prepare('DELETE FROM auth_codes WHERE expires_at < ?1').bind(now).run().catch(() => undefined)
+  await env.DB.prepare('DELETE FROM used_tg_open WHERE expires_at < ?1').bind(now).run().catch(() => undefined)
+  await env.DB.prepare('DELETE FROM used_tg_hashes WHERE expires_at < ?1').bind(now).run().catch(() => undefined)
+  await env.DB.prepare('DELETE FROM telegram_login_codes WHERE created_at < ?1').bind(now - 86_400_000).run().catch(() => undefined)
 }
 
 /* ── router ──────────────────────────────────────────────────────────────── */
@@ -2167,6 +2310,7 @@ async function health(request: Request, env: Env): Promise<Response> {
 const ROUTES = [
   'GET /api/health',
   'GET /api/auth/config',
+  'POST /api/auth/code',
   'POST /api/auth/telegram',
   'POST /api/auth/telegram-init',
   'GET /api/auth/telegram-poll',
@@ -2274,7 +2418,9 @@ export default {
     if (request.method !== 'GET' && request.method !== 'HEAD') {
       const hasBearer = (request.headers.get('Authorization') || '').toLowerCase().startsWith('bearer ')
       const origin = request.headers.get('Origin')
-      if (!hasBearer && origin && !isAppOrigin(origin)) {
+      const site = request.headers.get('Sec-Fetch-Site')
+      // L-5 · refuse a foreign Origin OR a browser-marked cross-site write even without Origin.
+      if (!hasBearer && ((origin && !isAppOrigin(origin)) || site === 'cross-site')) {
         return fail(403, 'bad_origin', 'Cross-site request refused.', request)
       }
     }
@@ -2288,9 +2434,10 @@ export default {
         const parsed = parseTts(url)
         if (!parsed.ok) return reply({ ok: false, error: parsed.code, message: parsed.message }, 400, request)
         const cache = typeof caches !== 'undefined' ? (caches as any).default : undefined
-        /* Only uncached syntheses count against the caller — cached words are free to every learner. */
+        /* Only uncached syntheses count against the caller — cached words are free to every learner.
+           L-9 · kept low (30 / 10 min) because each uncached synthesis writes an R2 object. */
         const audio = await synthesize(parsed.req, cache, env.UPLOADS, async () =>
-          rateLimit(env, `tts:ip:${await clientKey(request)}`, 60, 10 * MINUTE_MS),
+          rateLimit(env, `tts:ip:${await clientKey(request)}`, 30, 10 * MINUTE_MS),
         )
         for (const [k, v] of Object.entries(cors(request.headers.get('Origin')))) audio.headers.set(k, v)
         return audio
@@ -2327,15 +2474,21 @@ export default {
       const message = String(error instanceof Error ? error.message : error)
       if (message === 'bad_json') return fail(400, 'bad_json', 'Body is not valid JSON.', request)
       if (message === 'too_large') return fail(413, 'too_large', 'Request is too large.', request)
+      // M-4 · fail closed: without SESSION_SECRET no auth/ticket/Telegram route may run.
+      if (message === 'session_secret_missing') {
+        console.error('session_secret_missing')
+        return fail(503, 'server_not_configured', 'Sign-in is not configured on this server right now.', request)
+      }
       // Log the detail server-side only: raw D1 / runtime messages must never reach a client.
       console.error('unhandled_error', message.slice(0, 300))
       return fail(500, 'server_error', 'Server error. Please try again.', request)
     }
   },
 
-  /** Daily 00:00 UTC (09:00 KST) cron — KIIP & TOPIK opening / closing-tomorrow alerts + Monday digest. */
+  /** Daily 00:00 UTC (09:00 KST) cron — housekeeping + KIIP & TOPIK opening / closing-tomorrow alerts + Monday digest. */
   async scheduled(event: { scheduledTime?: number; cron?: string }, env: Env, ctx: Ctx): Promise<void> {
-    const work = runNewsletterCron(env, Number(event?.scheduledTime) || Date.now())
+    const now = Number(event?.scheduledTime) || Date.now()
+    const work = runMaintenance(env, now).then(() => runNewsletterCron(env, now))
     if (ctx?.waitUntil) ctx.waitUntil(work)
     else await work
   },
