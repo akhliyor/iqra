@@ -2,8 +2,10 @@
  * Accounts, sessions, Google OAuth and the 6-digit email code.
  *
  * The session id stored in D1 is HMAC(SESSION_SECRET, token), so a database leak cannot be replayed as a
- * login; when the secret is missing the id falls back to SHA-256 of the token (the v4 scheme) and lookup
- * tries both, so sessions opened before v5 keep working.
+ * login. SESSION_SECRET is required: without it every auth call fails closed with
+ * session_secret_missing (HTTP 503) instead of signing with a published fallback constant. Only
+ * sessions created before 2026-12-21 (the v4 plain SHA-256 ids) may still be read once, until they
+ * reach their 30-day expiry.
  *
  * The email code follows the ClassPilot rules: 10-minute TTL, SHA-256 of (secret, email, code) stored,
  * attempts reserved atomically before comparing, single use, and hard caps on how often a code can be
@@ -21,9 +23,51 @@ const RESEND_GAP_MS = 60_000
 const OTP_HOURLY_PER_EMAIL = 5
 const OTP_HOURLY_PER_IP = 20
 
+/**
+ * Fail closed: every HMAC (session ids, email codes, link tickets, tg_open tokens, login nonces)
+ * needs SESSION_SECRET. A missing secret used to fall back to a constant published in this public
+ * repository, which would let anyone forge a sign-in ticket or brute-force a 6-digit code offline.
+ * Auth routes answer 503 server_not_configured instead (see index.ts error map).
+ */
+export function requireSecret(env: Env): string {
+  const secret = env.SESSION_SECRET
+  if (!secret || !secret.trim()) throw new Error('session_secret_missing')
+  return secret
+}
+
 /* ── passwords ────────────────────────────────────────────────────────────── */
 
-const PBKDF2_ITERATIONS = 5_000
+/** Workers caps PBKDF2 at 100,000 iterations — the OWASP ceiling the runtime allows. */
+export const PBKDF2_ITERATIONS = 100_000
+
+/** Passwords written before 2026-12-30 carry their iteration count (5,000) in the stored string. */
+export const PBKDF2_MIN_ITERATIONS = 1_000
+export const PASSWORD_MIN = 10
+export const PASSWORD_MAX = 128
+
+/** The most-guessed passwords — refused at sign-up (the policy is 10+ characters too). */
+export const COMMON_PASSWORDS: ReadonlySet<string> = new Set([
+  '1234567890', '12345678910', 'password12', 'password123', 'password1234', 'password12345',
+  'qwertyuiop', 'qwerty1234', 'qwertyuiop1', 'abc1234567', 'abcd123456', 'iloveyou12',
+  'iloveyou123', 'welcome123', 'letmein123', 'admin12345', 'admin123456', 'administrator',
+  'football12', 'basketball', 'baseball123', 'sunshine12', 'princess12', 'dragon1234',
+  'monkey1234', 'trustno123', '1q2w3e4r5t', '1qaz2wsx3e', 'zaq12wsx12', 'qwe123asd12',
+  'passw0rd12', 'p@ssword12', 'p@ssw0rd12', 'qwertyuiop123', 'korea123456', 'korean1234',
+  'hanqugeo12', 'hanguk1234', 'topik12345', 'kiip123456', 'iqra123456', 'student1234',
+  'student12345', 'busan12345', 'seoul12345', 'asdfghjkl1', 'zxcvbnm123', '9876543210',
+  '0000000000', '1111111111', '1231231234', 'a123456789', 'aa12345678', 'asdasd1234',
+  'qwerty12345', 'poiuytrewq', 'lkjhgfdsa1', 'm1n2b3v4c5', 'changeme123', 'changeme1234',
+  'welcome1234', 'letmein1234', 'password!123', 'secret1234', 'superman12', 'batman1234',
+])
+
+/** null when the password passes the sign-up policy, otherwise the server error code. */
+export function passwordPolicyError(password: string): 'weak_password' | 'password_too_long' | null {
+  if (typeof password !== 'string') return 'weak_password'
+  if (password.length > PASSWORD_MAX) return 'password_too_long'
+  if (password.length < PASSWORD_MIN) return 'weak_password'
+  if (COMMON_PASSWORDS.has(password.toLowerCase())) return 'weak_password'
+  return null
+}
 
 export async function hashPassword(password: string): Promise<string> {
   const salt = crypto.getRandomValues(new Uint8Array(16))
@@ -32,10 +76,24 @@ export async function hashPassword(password: string): Promise<string> {
   return `pbkdf2$${PBKDF2_ITERATIONS}$${b64(salt)}$${b64(bits)}`
 }
 
+/** Iteration count recorded in a stored `pbkdf2$<iter>$<salt>$<hash>` string (0 when unreadable). */
+export function passwordIterations(stored: string): number {
+  const parts = String(stored || '').split('$')
+  if (parts.length !== 4 || parts[0] !== 'pbkdf2') return 0
+  const iterations = Number(parts[1]) || 0
+  return iterations >= PBKDF2_MIN_ITERATIONS && iterations <= PBKDF2_ITERATIONS ? iterations : 0
+}
+
+/** True for a legacy hash written with fewer iterations than today's policy — rehash on sign-in. */
+export function needsPasswordRehash(stored: string): boolean {
+  const iterations = passwordIterations(stored)
+  return iterations > 0 && iterations < PBKDF2_ITERATIONS
+}
+
 export async function verifyPassword(password: string, stored: string): Promise<boolean> {
   const parts = String(stored || '').split('$')
   if (parts.length !== 4 || parts[0] !== 'pbkdf2') return false
-  const iterations = Number(parts[1]) || 0
+  const iterations = passwordIterations(stored)
   if (iterations < 1) return false
   const salt = Uint8Array.from(atob(parts[2]), (c) => c.charCodeAt(0))
   const expected = Uint8Array.from(atob(parts[3]), (c) => c.charCodeAt(0))
@@ -45,6 +103,14 @@ export async function verifyPassword(password: string, stored: string): Promise<
   let diff = 0
   for (let i = 0; i < bits.length; i++) diff |= bits[i] ^ expected[i]
   return diff === 0
+}
+
+/** Build a legacy 5,000-iteration hash — only used by tests to prove old hashes keep verifying. */
+export async function hashPasswordLegacy(password: string, iterations = 5_000): Promise<string> {
+  const salt = crypto.getRandomValues(new Uint8Array(16))
+  const key = await crypto.subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, ['deriveBits'])
+  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations }, key, 256)
+  return `pbkdf2$${iterations}$${b64(salt)}$${b64(bits)}`
 }
 
 /* ── sessions ─────────────────────────────────────────────────────────────── */
@@ -60,15 +126,27 @@ export interface SessionUser {
 }
 
 async function sessionId(env: Env, token: string): Promise<string> {
-  return env.SESSION_SECRET ? hmacHex(env.SESSION_SECRET, token) : sha256hex(token)
+  return hmacHex(requireSecret(env), token)
 }
+
+/**
+ * Sessions opened before PR #13 (2026-12-20) may still be stored under the v4 plain SHA-256 id.
+ * They keep working until their 30-day expiry (2027-01-19), and only those old rows: a legacy id
+ * lookup can never match a session created after the cutoff.
+ */
+const LEGACY_SESSION_CUTOFF = Date.parse('2026-12-21T00:00:00Z')
 
 function bearerOf(request: Request): string {
   const header = request.headers.get('Authorization') || ''
   if (header.toLowerCase().startsWith('bearer ')) return header.slice(7).trim()
   const cookie = request.headers.get('Cookie') || ''
   const hit = cookie.split(';').map((c) => c.trim()).find((c) => c.startsWith(`${SESSION_COOKIE}=`))
-  return hit ? decodeURIComponent(hit.slice(SESSION_COOKIE.length + 1)) : ''
+  if (!hit) return ''
+  try {
+    return decodeURIComponent(hit.slice(SESSION_COOKIE.length + 1))
+  } catch {
+    return ''
+  }
 }
 
 export async function openSession(env: Env, userId: string): Promise<string> {
@@ -82,17 +160,19 @@ export async function openSession(env: Env, userId: string): Promise<string> {
   return token
 }
 
-const SESSION_COLS = `SELECT s.expires_at, u.id, u.email, u.name, u.email_verified FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = ?1`
+const SESSION_COLS = `SELECT s.expires_at, s.created_at, u.id, u.email, u.name, u.email_verified FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = ?1`
 
 export async function sessionUser(request: Request, env: Env): Promise<SessionUser | null> {
   const token = bearerOf(request)
   if (!token || token.length < 20) return null
-  const ids = [await sessionId(env, token)]
-  // A session opened under v4 (plain SHA-256 id) still answers once after the secret is introduced.
-  if (env.SESSION_SECRET) ids.push(await sha256hex(token))
-  for (const id of ids) {
+  const secret = requireSecret(env)
+  const ids: Array<{ id: string; legacy: boolean }> = [{ id: await hmacHex(secret, token), legacy: false }]
+  // A session opened under v4 (plain SHA-256 id) still answers — only if the row predates the cutoff.
+  ids.push({ id: await sha256hex(token), legacy: true })
+  for (const { id, legacy } of ids) {
     const row = await env.DB.prepare(SESSION_COLS).bind(id).first()
     if (!row) continue
+    if (legacy && Number(row.created_at || 0) >= LEGACY_SESSION_CUTOFF) continue
     if (Number(row.expires_at) < Date.now()) {
       await env.DB.prepare('DELETE FROM sessions WHERE token = ?1').bind(id).run()
       return null
@@ -106,7 +186,7 @@ export async function endSession(request: Request, env: Env): Promise<void> {
   const token = bearerOf(request)
   if (!token) return
   await env.DB.prepare('DELETE FROM sessions WHERE token = ?1').bind(await sessionId(env, token)).run()
-  if (env.SESSION_SECRET) await env.DB.prepare('DELETE FROM sessions WHERE token = ?1').bind(await sha256hex(token)).run()
+  await env.DB.prepare('DELETE FROM sessions WHERE token = ?1').bind(await sha256hex(token)).run()
 }
 
 export const sessionCookie = (token: string | null, request: Request) => {
@@ -166,10 +246,13 @@ async function createUser(
       .bind(id, email, name, passwordHash, Date.now(), emailVerified)
       .run()
     return { id, email, name }
-  } catch {
-    // Unique-index race: another request created the row; read it back.
+  } catch (error) {
+    // Only a unique-index race may fall back to reading the row back — any other insert failure
+    // must surface as an error instead of pretending the existing row was just created.
+    const message = String(error instanceof Error ? error.message : error).toLowerCase()
+    if (!message.includes('unique')) throw error
     const row = await findByEmail(env, email)
-    if (!row) throw new Error('user_create_failed')
+    if (!row) throw error
     return { id: row.id, email: row.email, name: row.name }
   }
 }
@@ -177,14 +260,32 @@ async function createUser(
 /** A password sign-up is unverified until the 6-digit code is entered. */
 export async function signUpWithPassword(env: Env, email: string, password: string, name: string) {
   const exists = await findByEmail(env, email)
-  if (exists) return { ok: false as const, code: 'email_taken' }
+  if (exists) {
+    if (Number(exists.email_verified) === 1) return { ok: false as const, code: 'email_taken' }
+    // A row parked by an earlier unverified sign-up proves nothing: it must keep no password,
+    // handle or referral from whoever squatted the address. Delete it and start a clean row.
+    await env.DB.prepare('DELETE FROM users WHERE id = ?1 AND email_verified = 0').bind(exists.id).run()
+    await env.DB.prepare('DELETE FROM user_identities WHERE user_id = ?1').bind(exists.id).run().catch(() => undefined)
+  }
   const user = await createUser(env, email, name, await hashPassword(password), 0)
   return { ok: true as const, user }
 }
 
-/** The code was right: the account may now sign in normally. */
+/**
+ * The code was right: the account may now sign in normally. A row parked unverified by someone's
+ * password sign-up never keeps the credential (or handle / referral) chosen before the owner proved
+ * the address — otherwise the squatter would hold a permanent password on the victim's account.
+ */
 export async function markEmailVerified(env: Env, userId: string): Promise<void> {
-  await env.DB.prepare('UPDATE users SET email_verified = 1 WHERE id = ?1').bind(userId).run()
+  await env.DB.prepare(
+    `UPDATE users SET email_verified = 1,
+       password_hash = CASE WHEN email_verified = 0 THEN '' ELSE password_hash END,
+       handle = CASE WHEN email_verified = 0 THEN NULL ELSE handle END,
+       referred_by = CASE WHEN email_verified = 0 THEN NULL ELSE referred_by END
+     WHERE id = ?1`,
+  )
+    .bind(userId)
+    .run()
 }
 
 export async function emailVerifiedOf(env: Env, userId: string): Promise<boolean> {
@@ -193,6 +294,7 @@ export async function emailVerifiedOf(env: Env, userId: string): Promise<boolean
 }
 
 export async function signInWithPassword(env: Env, email: string, password: string) {
+  if (password.length > PASSWORD_MAX) return null
   let row = await env.DB.prepare('SELECT id, email, name, password_hash FROM users WHERE email = ?1').bind(email).first()
   if (!row) {
     // v16 · one person, two Gmails (#10714): a linked email identity also finds the one account.
@@ -207,7 +309,15 @@ export async function signInWithPassword(env: Env, email: string, password: stri
     }
   }
   if (!row || !row.password_hash) return null
-  return (await verifyPassword(password, row.password_hash)) ? { id: row.id, email: row.email, name: row.name } : null
+  const stored = String(row.password_hash)
+  if (!(await verifyPassword(password, stored))) return null
+  // Transparent upgrade: a legacy 5,000-iteration hash is re-written at 100,000 on the first good sign-in.
+  if (needsPasswordRehash(stored)) {
+    await env.DB.prepare('UPDATE users SET password_hash = ?1 WHERE id = ?2')
+      .bind(await hashPassword(password), row.id)
+      .run()
+  }
+  return { id: row.id, email: row.email, name: row.name }
 }
 
 /** Google and email-code sign-ins land here: an existing address is reused, a new one is created. */
@@ -377,7 +487,9 @@ export function generateCode(): string {
 }
 
 const codeHash = (secret: string, email: string, code: string) => sha256hex(`${secret}:email-login:${email}:${code}`)
-const browserHash = (secret: string, nonce: string) => sha256hex(`${secret}:browser:${nonce}`)
+/** Hash of a browser nonce under the server secret: binds a code (email or Telegram one-tap) to its browser. */
+export const browserNonceHash = (secret: string, nonce: string) => sha256hex(`${secret}:browser:${nonce}`)
+const browserHash = browserNonceHash
 
 export type IssueResult = { ok: true; code: string } | { ok: false; reason: 'rate_limited'; retryAfterMs: number }
 
@@ -385,7 +497,7 @@ export async function issueEmailCode(
   env: Env,
   opts: { email: string; ip: string; browser?: string; purpose?: 'login' | 'signup' | 'link' },
 ): Promise<IssueResult> {
-  const secret = env.SESSION_SECRET || 'kiip-insecure-fallback'
+  const secret = requireSecret(env)
   const now = Date.now()
   const mine = await env.DB.prepare('SELECT created_at FROM email_codes WHERE email = ?1 ORDER BY created_at DESC LIMIT 1')
     .bind(opts.email)
@@ -434,7 +546,7 @@ export async function verifyEmailCode(
   opts: { email: string; code: string; browser?: string; purpose?: 'login' | 'signup' | 'link' },
 ): Promise<VerifyOutcome> {
   if (!/^\d{6}$/.test(opts.code)) return 'invalid'
-  const secret = env.SESSION_SECRET || 'kiip-insecure-fallback'
+  const secret = requireSecret(env)
   const now = Date.now()
   const row = await env.DB.prepare(
     `SELECT id, code_hash, attempts, expires_at, browser_hash FROM email_codes
@@ -468,7 +580,8 @@ export async function verifyEmailCode(
  *
  * Telegram signs the sorted `key=value` lines (everything except `hash`) with
  * HMAC-SHA256 using SHA-256(bot_token) as the key. The hash is checked in constant time and the
- * auth_date must be recent (24 hours), so an old captured payload cannot be replayed forever.
+ * auth_date must be recent (10 minutes, tightened from Telegram's 24-hour default), and the payload
+ * hash is then recorded once in `used_tg_hashes` so a captured payload cannot be replayed.
  */
 export interface TelegramPayload {
   id: string
@@ -482,7 +595,29 @@ export type TelegramCheck =
   | { ok: true; user: TelegramPayload }
   | { ok: false; error: 'bad_hash' | 'missing_fields' | 'expired' }
 
-export const TELEGRAM_MAX_AGE_SECONDS = 86_400
+export const TELEGRAM_MAX_AGE_SECONDS = 600
+
+/**
+ * Record a verified Login Widget payload hash for its replay window. Returns 'replay' when the
+ * same hash was already accepted; fails open only if the table is missing (migration not applied).
+ */
+export async function consumeTelegramHash(env: Env, hash: string, windowEndMs: number, now = Date.now()): Promise<'ok' | 'replay'> {
+  const clean = String(hash || '').toLowerCase().slice(0, 128)
+  if (!clean) return 'replay'
+  try {
+    const done = await env.DB.prepare('INSERT OR IGNORE INTO used_tg_hashes (hash, expires_at) VALUES (?1, ?2)')
+      .bind(clean, Math.max(windowEndMs, now + 60_000))
+      .run()
+    if (Number(done?.meta?.changes ?? 0) !== 1) return 'replay'
+    if (Math.random() < 0.05) {
+      await env.DB.prepare('DELETE FROM used_tg_hashes WHERE expires_at < ?1').bind(now).run().catch(() => undefined)
+    }
+    return 'ok'
+  } catch {
+    /* used_tg_hashes table missing (migration not applied yet) → signature + age check still hold */
+    return 'ok'
+  }
+}
 
 export function telegramDataCheckString(data: Record<string, unknown>): string {
   return Object.keys(data)
@@ -841,6 +976,8 @@ export async function mergeAccountInto(env: Env, sourceId: string, targetId: str
       )
     }
     await run('DELETE FROM placements WHERE user_id = ?1', sourceId)
+    // Reader AI cache for the folded account's private PDFs (book_id = pdf:<userId>:<pdfId>).
+    await run('DELETE FROM book_ai_cache WHERE book_id LIKE ?1', `pdf:${sourceId}:%`)
     await run('DELETE FROM user_identities WHERE user_id = ?1', sourceId)
     await run('DELETE FROM users WHERE id = ?1', sourceId)
     return true
@@ -1034,7 +1171,8 @@ export async function resolveIdentity(
 
 /* ── link tokens: a short-lived, HMAC-signed ticket that says «attach this provider to MY account» ── */
 
-export const linkSecret = (env: Env): string => env.SESSION_SECRET || 'kiip-link-insecure-fallback'
+/** The signing key for link tickets and tg_open tokens — never a fallback constant (fails closed). */
+export const linkSecret = (env: Env): string => requireSecret(env)
 export const LINK_TOKEN_TTL_MS = 15 * 60_000
 
 export async function makeLinkToken(
@@ -1071,4 +1209,75 @@ export async function parseLinkToken(
 /** Client IP for the code rate windows. */
 export function clientIp(request: Request): string {
   return request.headers.get('cf-connecting-ip') || (request.headers.get('x-forwarded-for') || '').split(',')[0]!.trim() || 'unknown'
+}
+
+/* ── OAuth one-time codes: Google/Kakao start → POST /api/auth/code ───────────── */
+
+/**
+ * The OAuth callback used to redirect with `?token=<session>`, which anyone could put in a link to
+ * sign a victim into the attacker's account. Now it redirects with a random single-use `?code=`
+ * (60 s TTL) bound to the browser verifier (`v=`) that started the redirect; the SPA exchanges it
+ * with POST /api/auth/code. A link with someone else's code fails the verifier check.
+ */
+export const AUTH_CODE_TTL_MS = 60_000
+
+export const oauthVerifierHash = (secret: string, verifier: string) => sha256hex(`${secret}:oauth-verifier:${verifier}`)
+
+export async function issueAuthCode(env: Env, userId: string, verifierHash: string, now = Date.now()): Promise<string> {
+  const secret = requireSecret(env)
+  const code = randomToken(24)
+  const codeHashValue = await hmacHex(secret, `auth-code:${code}`)
+  await env.DB.prepare(
+    'INSERT INTO auth_codes (code_hash, user_id, verifier_hash, expires_at, created_at) VALUES (?1,?2,?3,?4,?5)',
+  )
+    .bind(codeHashValue, userId, String(verifierHash || ''), now + AUTH_CODE_TTL_MS, now)
+    .run()
+  await env.DB.prepare('DELETE FROM auth_codes WHERE expires_at < ?1').bind(now - 3_600_000).run().catch(() => undefined)
+  return code
+}
+
+/**
+ * Redeem the one-time code: the row is consumed atomically and the verifier must match the hash the
+ * browser that started the OAuth flow sent. Returns the user id, or null for any failure.
+ */
+export async function redeemAuthCode(env: Env, rawCode: string, verifier: string, now = Date.now()): Promise<string | null> {
+  const code = String(rawCode || '').trim()
+  if (!code || code.length < 16 || code.length > 128) return null
+  if (!verifier || verifier.length < 16 || verifier.length > 128) return null
+  const secret = requireSecret(env)
+  const codeHashValue = await hmacHex(secret, `auth-code:${code}`)
+  const row = await env.DB.prepare('SELECT user_id, verifier_hash, expires_at FROM auth_codes WHERE code_hash = ?1')
+    .bind(codeHashValue)
+    .first()
+  if (!row) return null
+  if (Number(row.expires_at) < now) return null
+  const mine = await oauthVerifierHash(secret, verifier)
+  if (!safeEqual(String(row.verifier_hash || ''), mine)) return null
+  const consumed = await env.DB.prepare('DELETE FROM auth_codes WHERE code_hash = ?1').bind(codeHashValue).run()
+  if (Number(consumed?.meta?.changes ?? 0) !== 1) return null
+  return String(row.user_id)
+}
+
+/* ── Telegram «Iqra'ni ochish» (?tg_open=) tokens are one-time ──────────────── */
+
+/**
+ * Record the token's jti for its lifetime. Returns false when the same token is presented again —
+ * so a forwarded or leaked chat link cannot open a second session.
+ */
+export async function consumeTelegramOpenJti(env: Env, jti: string, expiresAtMs: number, now = Date.now()): Promise<boolean> {
+  const id = String(jti || '').trim()
+  if (!id) return false
+  try {
+    const done = await env.DB.prepare('INSERT OR IGNORE INTO used_tg_open (jti, expires_at) VALUES (?1, ?2)')
+      .bind(id, Math.max(expiresAtMs, now + 60_000))
+      .run()
+    if (Number(done?.meta?.changes ?? 0) !== 1) return false
+    if (Math.random() < 0.05) {
+      await env.DB.prepare('DELETE FROM used_tg_open WHERE expires_at < ?1').bind(now).run().catch(() => undefined)
+    }
+    return true
+  } catch {
+    /* migration not applied yet → the signature and expiry still gate the token */
+    return true
+  }
 }

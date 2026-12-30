@@ -8,7 +8,7 @@ import { str } from './lib'
 import { chatJson } from './ai'
 import { fail, readJson, reply } from './http'
 import { sessionUser } from './auth'
-import { creditsExhaustedBody, spendAiTurn } from './v7'
+import { creditsExhaustedBody, refundAiTurn, spendAiTurn } from './v7'
 
 export const WRITING_SYSTEM = `You are "AI Ustoz", the Korean writing coach inside Iqra, a Korean-learning platform for Uzbek speakers. You correct one short piece of Korean writing (TOPIK II 쓰기 practice, KIIP writing or an everyday note).
 
@@ -92,5 +92,7 @@ export async function apiWriting(request: Request, env: Env): Promise<Response> 
       break
     }
   }
-  return reply({ ok: false, error: 'ai_unavailable', message: 'AI Ustoz hozir javob bera olmadi.', detail: lastFailure }, 502, request)
+  console.error('writing_ai_failed', lastFailure.slice(0, 160))
+  await refundAiTurn(env, user, spend.source)
+  return reply({ ok: false, error: 'ai_unavailable', message: 'AI Ustoz hozir javob bera olmadi.' }, 502, request)
 }

@@ -325,7 +325,7 @@ const ok = (name, condition, detail = '') => {
   ok('auth: linkIdentity folds legacy telegram_id/kakao_id ghosts and adopts a verified real email',
     authTs.includes('SELECT id FROM users WHERE ${col} = ?1 AND id <> ?2 LIMIT 1') && authTs.includes('await adoptRealEmail(env, userId, email)'))
   ok('worker: Telegram app login remembers the active account (telegram-init → target_user_id)',
-    indexTs.includes('const active = await sessionUser(request, env).catch(() => null)') && indexTs.includes('telegramLoginInit(env, active?.id ?? null)') && botTs.includes('target_user_id') && botTs.includes('linkIdentity(env, targetId, \'telegram\', tgId'))
+    indexTs.includes('const active = await sessionUser(request, env).catch(() => null)') && indexTs.includes('telegramLoginInit(env, active?.id ?? null, browser)') && botTs.includes('target_user_id') && botTs.includes('linkIdentity(env, targetId, \'telegram\', tgId'))
   ok('worker: Telegram Login Widget POST links into the active session account',
     indexTs.includes("linkIdentity(env, active.id, 'telegram', checked.user.id") && indexTs.includes("telegram_linked_elsewhere") && apiTs.includes("call<AuthReply>('/api/auth/telegram', { method: 'POST', body: user })"))
   ok('worker: bot /start <link token> uses linkIdentity (merges a ghost, refuses a real other account)',

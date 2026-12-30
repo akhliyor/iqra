@@ -6,15 +6,18 @@
  * the referrer himself, and a certificate is a real row that anyone can check by its id.
  */
 import type { Env } from './lib'
-import { newId, str } from './lib'
+import { newId, safeDecode, str } from './lib'
 import { SECURITY_HEADERS, fail, readJson, reply } from './http'
 import { sessionUser, type SessionUser } from './auth'
 import { notifyTelegram, notifyTelegramEvent } from './telegramBot'
+import { clientKey, rateLimit } from './rate'
 
 /* ── constants ───────────────────────────────────────────────────────────── */
 
 export const FREE_DAILY_AI = 15
 export const REFERRAL_BONUS = 25
+/** One account can earn referral credits for at most this many verified friends. */
+export const REFERRAL_MAX_PER_REFERRER = 10
 /** The site the app is published on; a deployment can override it with APP_BASE_URL. */
 export const APP_ORIGIN = 'https://iqra.useclasspilot.com'
 export const appOrigin = (env: Env): string => (env.APP_BASE_URL || APP_ORIGIN).replace(/\/$/, '')
@@ -153,20 +156,22 @@ export async function creditState(env: Env, user: SessionUser): Promise<CreditSt
 /**
  * One AI Ustoz turn. A learner with their own saved key spends nothing; otherwise the free daily
  * allowance goes first and the referral bonus after it. Never partially spends: a refusal spends nothing.
+ * The result carries `source` so a failed AI call can be refunded (refundAiTurn).
  */
 export async function spendAiTurn(
   env: Env,
   user: SessionUser,
-): Promise<{ ok: true; state: CreditState } | { ok: false; state: CreditState }> {
+): Promise<{ ok: true; state: CreditState; source: 'daily' | 'bonus' | 'unlimited' } | { ok: false; state: CreditState }> {
   const state = await creditState(env, user)
-  if (state.unlimited) return { ok: true, state }
+  if (state.unlimited) return { ok: true, state, source: 'unlimited' }
   if (state.used < FREE_DAILY_AI) {
     const done = await env.DB.prepare(
       'UPDATE users SET ai_used_today = ai_used_today + 1 WHERE id = ?1 AND ai_last_reset = ?2 AND ai_used_today < ?3',
     )
       .bind(user.id, todayKST(), FREE_DAILY_AI)
       .run()
-    if (Number(done?.meta?.changes ?? 0) === 1) return { ok: true, state: { ...state, used: state.used + 1, freeUsed: state.freeUsed + 1, remaining: state.remaining - 1 } }
+    if (Number(done?.meta?.changes ?? 0) === 1)
+      return { ok: true, source: 'daily', state: { ...state, used: state.used + 1, freeUsed: state.freeUsed + 1, remaining: state.remaining - 1 } }
   }
   if (state.bonus > 0) {
     const done = await env.DB.prepare(
@@ -175,10 +180,31 @@ export async function spendAiTurn(
       .bind(user.id)
       .run()
     if (Number(done?.meta?.changes ?? 0) === 1) {
-      return { ok: true, state: { ...state, bonus: state.bonus - 1, used: state.used + 1, remaining: Math.max(0, state.remaining - 1) } }
+      return { ok: true, source: 'bonus', state: { ...state, bonus: state.bonus - 1, used: state.used + 1, remaining: Math.max(0, state.remaining - 1) } }
     }
   }
   return { ok: false, state }
+}
+
+/** Give back a turn that was spent but produced no answer (model failure / timeout). */
+export async function refundAiTurn(env: Env, user: SessionUser, source: 'daily' | 'bonus' | 'unlimited' | string): Promise<void> {
+  try {
+    if (source === 'daily') {
+      await env.DB.prepare(
+        'UPDATE users SET ai_used_today = MAX(0, ai_used_today - 1) WHERE id = ?1 AND ai_last_reset = ?2 AND ai_used_today > 0',
+      )
+        .bind(user.id, todayKST())
+        .run()
+    } else if (source === 'bonus') {
+      await env.DB.prepare(
+        'UPDATE users SET ai_credits = ai_credits + 1, ai_used_today = MAX(0, ai_used_today - 1) WHERE id = ?1',
+      )
+        .bind(user.id)
+        .run()
+    }
+  } catch {
+    /* a refund is best-effort; never fail the request over it */
+  }
 }
 
 /** The 402 body: what is left, the exact link that earns more, and the Uzbek line the sheet shows. */
@@ -254,11 +280,14 @@ async function resolveRef(env: Env, raw: unknown): Promise<{ id: string; handle:
   return { id: String(row.id), handle: String(row.handle || '') }
 }
 
-/** Remember who invited this account — once, and never itself. */
+/** Remember who invited this account — once, never itself and never a reciprocal pair. */
 export async function attachReferral(env: Env, userId: string, raw: unknown): Promise<boolean> {
   if (!raw) return false
   const referrer = await resolveRef(env, raw)
   if (!referrer || referrer.id === userId) return false
+  // Anti cross-referral ring: if the referrer was itself invited by this account, refuse.
+  const r = await env.DB.prepare('SELECT referred_by FROM users WHERE id = ?1').bind(referrer.id).first()
+  if (r?.referred_by && String(r.referred_by) === userId) return false
   const done = await env.DB.prepare(
     'UPDATE users SET referred_by = ?1 WHERE id = ?2 AND referred_by IS NULL AND referral_credited = 0',
   )
@@ -270,6 +299,8 @@ export async function attachReferral(env: Env, userId: string, raw: unknown): Pr
 /**
  * Pay the referral the first time the invited account proves its email (or signs in with Google),
  * and never again: `referral_credited` is the guard, and the credit update is conditional on it.
+ * Anti-abuse: the referrer must still be under REFERRAL_MAX_PER_REFERRER credited friends and the
+ * pair must not be reciprocal (A invited B and B invited A).
  */
 export async function creditPendingReferral(env: Env, userId: string): Promise<boolean> {
   const row = await env.DB.prepare(
@@ -282,18 +313,31 @@ export async function creditPendingReferral(env: Env, userId: string): Promise<b
   if (Number(row.email_verified) !== 1) return false
   if (Number(row.is_demo) === 1) return false
   if (String(row.referred_by) === userId) return false
+  const referrer = await env.DB.prepare('SELECT referral_count, referred_by, is_demo FROM users WHERE id = ?1')
+    .bind(row.referred_by)
+    .first()
+  if (!referrer || Number(referrer.is_demo) === 1) return false
+  if (referrer.referred_by && String(referrer.referred_by) === userId) return false
+  if (Number(referrer.referral_count ?? 0) >= REFERRAL_MAX_PER_REFERRER) return false
   const claim = await env.DB.prepare(
     'UPDATE users SET referral_credited = 1 WHERE id = ?1 AND referral_credited = 0',
   )
     .bind(userId)
     .run()
   if (Number(claim?.meta?.changes ?? 0) !== 1) return false
-  await env.DB.batch([
-    env.DB.prepare('UPDATE users SET ai_credits = ai_credits + ?1 WHERE id = ?2').bind(REFERRAL_BONUS, row.referred_by),
-    env.DB.prepare('UPDATE users SET ai_credits = ai_credits + ?1 WHERE id = ?2').bind(REFERRAL_BONUS, userId),
-    env.DB.prepare('UPDATE users SET referral_count = referral_count + 1 WHERE id = ?1').bind(row.referred_by),
-  ])
-  return true
+  // The referrer is credited only while still below the cap (atomic conditional update).
+  const paid = await env.DB.prepare(
+    'UPDATE users SET ai_credits = ai_credits + ?1, referral_count = referral_count + 1 WHERE id = ?2 AND referral_count < ?3',
+  )
+    .bind(REFERRAL_BONUS, row.referred_by, REFERRAL_MAX_PER_REFERRER)
+    .run()
+  const referrerPaid = Number(paid?.meta?.changes ?? 0) === 1
+  if (referrerPaid) {
+    await env.DB.prepare('UPDATE users SET ai_credits = ai_credits + ?1 WHERE id = ?2')
+      .bind(REFERRAL_BONUS, userId)
+      .run()
+  }
+  return referrerPaid
 }
 
 /* ── handles + referral routes ───────────────────────────────────────────── */
@@ -372,6 +416,24 @@ export async function apiReferral(request: Request, env: Env): Promise<Response>
 export async function apiReferralClaim(request: Request, env: Env): Promise<Response> {
   const user = await sessionUser(request, env)
   if (!user) return fail(401, 'unauthorized', 'Kirish kerak.', request)
+  const ipGate = await rateLimit(env, `refclaim:ip:${await clientKey(request)}`, 15, 3_600_000)
+  if (!ipGate.allowed) {
+    return reply(
+      { ok: false, error: 'rate_limited', retryAfterMs: ipGate.retryAfterMs, message: 'Juda ko‘p urinish — bir ozdan keyin qayta urinib ko‘ring.' },
+      429,
+      request,
+      { 'Retry-After': String(Math.max(1, Math.ceil(ipGate.retryAfterMs / 1000))) },
+    )
+  }
+  const userGate = await rateLimit(env, `refclaim:u:${user.id}`, 5, 3_600_000)
+  if (!userGate.allowed) {
+    return reply(
+      { ok: false, error: 'rate_limited', retryAfterMs: userGate.retryAfterMs, message: 'Juda ko‘p urinish — bir ozdan keyin qayta urinib ko‘ring.' },
+      429,
+      request,
+      { 'Retry-After': String(Math.max(1, Math.ceil(userGate.retryAfterMs / 1000))) },
+    )
+  }
   const body = await readJson(request)
   const attached = await attachReferral(env, user.id, body?.ref)
   const credited = await creditPendingReferral(env, user.id)
@@ -666,9 +728,11 @@ async function postDetail(request: Request, env: Env, user: SessionUser, postId:
   }
   const comments = await env.DB.prepare(
     `SELECT c.*, u.name, u.handle, u.is_demo FROM social_comments c JOIN users u ON u.id = c.user_id
-     WHERE c.post_id = ?1 AND u.is_demo = 0 ORDER BY c.created_at ASC LIMIT 200`,
+     WHERE c.post_id = ?2 AND u.is_demo = 0
+       AND NOT EXISTS (SELECT 1 FROM social_blocks b WHERE b.blocker_id = ?1 AND b.blocked_id = c.user_id)
+     ORDER BY c.created_at ASC LIMIT 200`,
   )
-    .bind(postId)
+    .bind(user.id, postId)
     .all()
   return reply(
     {
@@ -738,14 +802,21 @@ async function profile(request: Request, env: Env, user: SessionUser, handleRaw:
 }
 
 export async function apiSocial(request: Request, env: Env, path: string): Promise<Response> {
-  // Public by unguessable post id: an <img> in the feed cannot send a Bearer header.
+  // Public by unguessable post id: an <img> in the feed cannot send a Bearer header. When the
+  // request does carry the viewer's session (same-origin cookie / bearer), a blocked author's photo
+  // is hidden exactly like their posts.
   const photoMatch = path.match(/^\/api\/social\/photo\/([^/]+)$/)
   if (photoMatch && request.method === 'GET') {
     if (!env.UPLOADS) return fail(503, 'storage_not_configured', 'Cloud storage is not configured on this server.', request)
-    const postId = decodeURIComponent(photoMatch[1])
-    const row = await env.DB.prepare('SELECT photo_key FROM social_posts WHERE id = ?1').bind(postId).first()
+    const postId = safeDecode(photoMatch[1])
+    if (!postId) return fail(400, 'bad_request', 'Bad photo id.', request)
+    const row = await env.DB.prepare('SELECT photo_key, user_id FROM social_posts WHERE id = ?1').bind(postId).first()
     const key = String(row?.photo_key || '')
     if (!key) return fail(404, 'photo_not_found', 'Bu postda rasm yo‘q.', request)
+    const viewer = await sessionUser(request, env).catch(() => null)
+    if (viewer && row?.user_id && (await isBlocked(env, viewer.id, String(row.user_id)))) {
+      return fail(404, 'photo_not_found', 'Rasm topilmadi.', request)
+    }
     const obj = await env.UPLOADS.get(key)
     if (!obj) return fail(404, 'photo_not_found', 'Rasm topilmadi.', request)
     const type = String(obj.httpMetadata?.contentType || '')
@@ -858,9 +929,11 @@ export async function apiSocial(request: Request, env: Env, path: string): Promi
 
   const likeMatch = path.match(/^\/api\/social\/posts\/([^/]+)\/like$/)
   if (likeMatch && request.method === 'POST') {
-    const postId = decodeURIComponent(likeMatch[1])
-    const post = await env.DB.prepare('SELECT id FROM social_posts WHERE id = ?1').bind(postId).first()
+    const postId = safeDecode(likeMatch[1])
+    if (!postId) return fail(400, 'bad_request', 'Bad post id.', request)
+    const post = await env.DB.prepare('SELECT id, user_id FROM social_posts WHERE id = ?1').bind(postId).first()
     if (!post) return fail(404, 'post_not_found', 'Bu post topilmadi.', request)
+    if (await isBlocked(env, user.id, String(post.user_id))) return fail(404, 'post_not_found', 'Bu post topilmadi.', request)
     const already = await env.DB.prepare('SELECT 1 AS x FROM social_likes WHERE post_id = ?1 AND user_id = ?2')
       .bind(postId, user.id)
       .first()
@@ -879,11 +952,13 @@ export async function apiSocial(request: Request, env: Env, path: string): Promi
 
   const commentsMatch = path.match(/^\/api\/social\/posts\/([^/]+)\/comments$/)
   if (commentsMatch) {
-    const postId = decodeURIComponent(commentsMatch[1])
-    const post = await env.DB.prepare('SELECT id FROM social_posts WHERE id = ?1').bind(postId).first()
+    const postId = safeDecode(commentsMatch[1])
+    if (!postId) return fail(400, 'bad_request', 'Bad post id.', request)
+    const post = await env.DB.prepare('SELECT id, user_id FROM social_posts WHERE id = ?1').bind(postId).first()
     if (!post) return fail(404, 'post_not_found', 'Bu post topilmadi.', request)
     if (request.method === 'GET') return postDetail(request, env, user, postId)
     if (request.method === 'POST') {
+      if (await isBlocked(env, user.id, String(post.user_id))) return fail(404, 'post_not_found', 'Bu post topilmadi.', request)
       const body = await readJson(request)
       const text = str(body?.body, 600)
       if (text.length < 1) return fail(400, 'bad_comment', 'Izoh yozing.', request)
@@ -914,7 +989,8 @@ export async function apiSocial(request: Request, env: Env, path: string): Promi
 
   const postMatch = path.match(/^\/api\/social\/posts\/([^/]+)$/)
   if (postMatch && request.method === 'DELETE') {
-    const postId = decodeURIComponent(postMatch[1])
+    const postId = safeDecode(postMatch[1])
+    if (!postId) return fail(400, 'bad_request', 'Bad post id.', request)
     const row = await env.DB.prepare('SELECT user_id FROM social_posts WHERE id = ?1').bind(postId).first()
     if (!row) return reply({ ok: true, deleted: postId }, 200, request)
     if (String(row.user_id) !== user.id) return fail(403, 'not_yours', 'Faqat o‘z postingizni o‘chirasiz.', request)
@@ -983,7 +1059,11 @@ export async function apiSocial(request: Request, env: Env, path: string): Promi
   }
 
   const profileMatch = path.match(/^\/api\/social\/profile\/(.+)$/)
-  if (profileMatch && request.method === 'GET') return profile(request, env, user, decodeURIComponent(profileMatch[1]))
+  if (profileMatch && request.method === 'GET') {
+    const handleParam = safeDecode(profileMatch[1])
+    if (handleParam === null) return fail(400, 'bad_handle', 'Handle noto‘g‘ri.', request)
+    return profile(request, env, user, handleParam)
+  }
 
   return fail(404, 'not_found', 'Unknown social route.', request)
 }
@@ -1002,6 +1082,9 @@ function certOf(env: Env, row: any) {
     levelLabel: String(row.level_label || ''),
     issuedAt: Number(row.issued_at),
     verifyUrl: `${appOrigin(env)}/?cert=${encodeURIComponent(String(row.id))}`,
+    /** Certificates record the learner's own mock result — never a server-graded exam. */
+    source: String(row.source || 'self'),
+    selfReported: true,
   }
 }
 
@@ -1009,7 +1092,8 @@ export async function apiCertificates(request: Request, env: Env, path: string):
   const idMatch = path.match(/^\/api\/certificates\/([^/]+)$/)
   if (idMatch && request.method === 'GET') {
     // Public: this is what a scanned QR code opens. No account, no email — the certificate only.
-    const id = decodeURIComponent(idMatch[1])
+    const id = safeDecode(idMatch[1])
+    if (id === null) return fail(400, 'bad_request', 'Bad certificate id.', request)
     const row = await env.DB.prepare('SELECT * FROM certificates WHERE id = ?1').bind(id).first()
     if (!row) {
       return reply(
@@ -1021,7 +1105,13 @@ export async function apiCertificates(request: Request, env: Env, path: string):
     return reply(
       {
         ok: true,
-        verified: true,
+        // Honest verification: the row exists in Iqra's database, but its score was entered by
+        // the learner (a mock-test record), so it is NOT a server-verified exam result.
+        verified: false,
+        selfReported: true,
+        verification: 'self_reported_mock',
+        notice:
+          'Bu yozuv Iqra bazasida mavjud: o‘quvchi o‘z sinov natijasini kiritgan (self-reported mock). Rasmiy KIIP yoki TOPIK natijasi emas.',
         certificate: certOf(env, row),
         issuer: 'Iqra — Koreys tili, KIIP va TOPIK taʼlim platformasi',
         checkedAt: Date.now(),
@@ -1055,8 +1145,8 @@ export async function apiCertificates(request: Request, env: Env, path: string):
     const id = newId()
     const now = Date.now()
     await env.DB.prepare(
-      `INSERT INTO certificates (id, user_id, recipient_name, recipient_handle, exam_type, title, score, max_score, level_label, issued_at)
-       VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)`,
+      `INSERT INTO certificates (id, user_id, recipient_name, recipient_handle, exam_type, title, score, max_score, level_label, issued_at, source)
+       VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'self')`,
     )
       .bind(id, user.id, name, identity.display, examType, title, score, maxScore, levelLabel, now)
       .run()
@@ -1069,7 +1159,8 @@ export async function apiCertificates(request: Request, env: Env, path: string):
   }
 
   if (idMatch && request.method === 'DELETE') {
-    const id = decodeURIComponent(idMatch[1])
+    const id = safeDecode(idMatch[1])
+    if (id === null) return fail(400, 'bad_request', 'Bad certificate id.', request)
     const row = await env.DB.prepare('SELECT user_id FROM certificates WHERE id = ?1').bind(id).first()
     if (!row) return reply({ ok: true, deleted: id }, 200, request)
     if (String(row.user_id) !== user.id) return fail(403, 'not_yours', 'Bu sertifikat sizga tegishli emas.', request)

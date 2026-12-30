@@ -133,18 +133,29 @@ orphan/duplicate accounts.
   Only a provider-only "ghost" account with no operational data and no other identities can be
   folded into the account being linked (`isGhostAccountById` → `mergeAccountInto`).
 - Unlinking is refused when it would remove the last sign-in method (`400 last_method`).
-- Telegram Login Widget hash verified in constant time with `SHA-256(bot_token)` key, plus
-  `auth_date` freshness; the `tg_open` handoff token is HMAC-signed with 60-minute TTL.
+- Telegram Login Widget hash verified in constant time with `SHA-256(bot_token)` key, plus a
+  10-minute `auth_date` freshness window and a one-time `used_tg_hashes` record; the `tg_open`
+  handoff token is HMAC-signed, 60-minute TTL and single-use (`used_tg_open` jti).
+- Telegram one-tap deep-link login: the `login_…` code is bound to the requesting browser's nonce
+  (`browser_hash`), lives 3 minutes, and is POST-only + IP rate-limited — a code sent to someone
+  else's Telegram opens nothing for the poller (`401 wrong_browser`).
+- Unverified password sign-ups: a row parked with `email_verified = 0` loses its password, handle
+  and referral the moment the real owner proves the address; unverified rows are purged after 48 h.
+- Referral credits: capped at 10 credited friends per referrer, reciprocal pairs refused,
+  `/api/referral/claim` rate-limited per IP and per user.
 
 ### T7. Session hijacking / leakage
 
-- 256-bit random tokens; D1 stores only `HMAC-SHA-256(SESSION_SECRET, token)` (SHA-256 fallback for
-  legacy rows), so a D1 dump cannot be replayed as a login.
+- 256-bit random tokens; D1 stores only `HMAC-SHA-256(SESSION_SECRET, token)` (a plain-SHA-256
+  lookup exists only for sessions created before 2026-12-21), so a D1 dump cannot be replayed as a
+  login. `SESSION_SECRET` is required — auth fails closed (503) without it.
 - 30-day expiry; expired rows deleted on lookup and opportunistically.
 - Cookie: `HttpOnly`, `Secure` on HTTPS; bearer token only travels over TLS.
 - Sign-out deletes the stored hash and clears the cookie. Account deletion removes all sessions.
-- OAuth callbacks deliver the token in `?token=` to the SPA which stores it and strips the URL;
-  `Referrer-Policy` prevents it leaving to third parties in a `Referer` header. (See residual risks.)
+- OAuth callbacks deliver a single-use 60-second `?code=` bound to the browser's verifier
+  (`POST /api/auth/code`), never the session token; `?code=`/`?auth=` are stripped from the URL
+  immediately via `history.replaceState`, and `Referrer-Policy` prevents leakage in a `Referer`.
+  A foreign `?token=` is ignored (no silent account adoption).
 
 ### T8. Secret leakage
 

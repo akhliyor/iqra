@@ -202,6 +202,9 @@ export interface Certificate {
   levelLabel: string
   issuedAt: number
   verifyUrl: string
+  /** 'self' — the learner's own mock-test record (never a server-graded exam) */
+  source?: string
+  selfReported?: boolean
 }
 
 export const issueCertificate = (input: {
@@ -228,10 +231,17 @@ export const deleteCertificate = (id: string) =>
 
 /** Public: what a scanned QR opens, with no session at all. */
 export const verifyCertificate = (id: string) =>
-  call<{ ok: boolean; verified: boolean; certificate: Certificate; issuer: string; checkedAt: number }>(
-    `/api/certificates/${encodeURIComponent(id)}`,
-    { timeoutMs: 15_000 },
-  )
+  call<{
+    ok: boolean
+    /** false: the record exists, but the score is self-reported (a mock record), not server-verified */
+    verified: boolean
+    selfReported?: boolean
+    verification?: string
+    notice?: string
+    certificate: Certificate
+    issuer: string
+    checkedAt: number
+  }>(`/api/certificates/${encodeURIComponent(id)}`, { timeoutMs: 15_000 })
 
 export { captureRefFromUrl, pendingRef, clearRef } from './ref'
 

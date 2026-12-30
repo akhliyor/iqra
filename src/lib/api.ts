@@ -213,11 +213,16 @@ export function authMessage(error: unknown): string {
     const map: Record<string, string> = {
       email_taken: 'Bu email bilan hisob allaqachon bor — kiring yoki boshqa email tanlang.',
       bad_credentials: 'Email yoki parol xato.',
-      weak_password: 'Parol kamida 6 belgidan iborat bo‘lishi kerak.',
+      weak_password: 'Parol kamida 10 belgidan iborat bo‘lishi kerak — oddiy parollar qabul qilinmaydi.',
+      password_too_long: 'Parol 128 belgidan oshmasligi kerak.',
       bad_email: 'Email manzil to‘g‘ri yozilmagan.',
       invalid_code: 'Kod xato — qaytadan urinib ko‘ring.',
       code_expired: 'Kodning muddati tugadi — «Qayta yuborish» ni bosing.',
       wrong_browser: 'Kod boshqa brauzerda so‘ralgan — kodni shu yerda qaytadan oling.',
+      bad_code: 'Kirish kodi eskirgan — qaytadan kirib ko‘ring.',
+      tg_open_used: 'Kirish havolasi allaqachon ishlatilgan — botda «🌐 Iqra\'ni ochish» tugmasini qayta bosing.',
+      tg_open_invalid: 'Kirish havolasi eskirgan — botda «🌐 Iqra\'ni ochish» tugmasini qayta bosing.',
+      telegram_replayed: 'Telegram tasdig‘i allaqachon ishlatilgan — qayta urinib ko‘ring.',
       rate_limited: 'Juda ko‘p urinish bo‘ldi — bir daqiqadan keyin qayta urinib ko‘ring.',
       mail_send_failed: 'Kod yuborilmadi — «Qayta yuborish» ni bosing.',
       no_account: 'Bu email bilan hisob topilmadi — ro‘yxatdan o‘ting.',
@@ -277,12 +282,21 @@ async function claimPendingRef(): Promise<void> {
   }
 }
 
+/** The .handle chosen on the sign-up form, sent again with the 6-digit code (L-7: attached only after proof). */
+let pendingSignupHandle = ''
+/** The invite code (typed on the form or kept from ?ref=) — also attached only after proof (L-7). */
+let pendingSignupRef = ''
+
 export async function signUp(email: string, password: string, name: string, handle?: string, ref?: string): Promise<SignUpOutcome> {
   set({ busy: true, error: '' })
   try {
+    // L-7 · the handle and invite code are NOT sent to /signup: the Worker attaches them only after
+    // the 6-digit code proves the address (verifySignup sends them back with the code).
+    pendingSignupHandle = handle?.trim().replace(/^\./, '') || ''
+    pendingSignupRef = (ref || pendingRef() || '').trim()
     const res = await call<AuthReply>('/api/auth/signup', {
       method: 'POST',
-      body: { email, password, name, handle: handle?.trim() || undefined, ref: ref || pendingRef() || undefined, browser: browserNonce() },
+      body: { email, password, name, browser: browserNonce() },
       auth: false,
     })
     if (res.needsVerification && !res.token) {
@@ -316,9 +330,17 @@ export async function verifySignup(email: string, code: string): Promise<void> {
   try {
     const res = await call<AuthReply>('/api/auth/verify-signup', {
       method: 'POST',
-      body: { email, code, browser: browserNonce() },
+      body: {
+        email,
+        code,
+        browser: browserNonce(),
+        handle: pendingSignupHandle || undefined,
+        ref: pendingSignupRef || pendingRef() || undefined,
+      },
       auth: false,
     })
+    pendingSignupHandle = ''
+    pendingSignupRef = ''
     adoptSession(res)
     await adoptOrPush()
     await claimPendingRef()
@@ -404,7 +426,7 @@ export async function authConfig(): Promise<ServerConfig | null> {
   }
 }
 
-/** Google sign-in is a redirect to the Worker, which comes back to the app with `?auth=ok&token=…`. */
+/** Google sign-in is a redirect to the Worker, which comes back to the app with `?auth=ok&code=…`. */
 export const googleSignInUrl = (): string => {
   // The host this page is on travels with the request: the Worker returns the learner to the same
   // site (iqra.useclasspilot.com or the pages.dev address) instead of always to one of them.
@@ -414,7 +436,7 @@ export const googleSignInUrl = (): string => {
   } catch {
     from = ''
   }
-  return `${API_BASE}/api/auth/google${from ? `?from=${from}` : ''}`
+  return `${API_BASE}/api/auth/google?v=${encodeURIComponent(oauthVerifier())}${from ? `&from=${from}` : ''}`
 }
 
 /* ── KakaoTalk sign-in (redirect) + Telegram Login Widget (callback POST) ─── */
@@ -426,7 +448,7 @@ export const kakaoSignInUrl = (): string => {
   } catch {
     from = ''
   }
-  return `${API_BASE}/api/auth/kakao${from ? `?from=${from}` : ''}`
+  return `${API_BASE}/api/auth/kakao?v=${encodeURIComponent(oauthVerifier())}${from ? `&from=${from}` : ''}`
 }
 
 /**
@@ -487,6 +509,8 @@ export async function telegramSignIn(user: TelegramUser): Promise<void> {
 
 export interface TelegramLoginStart {
   code: string
+  /** last 4 characters — shown in the sheet and in the bot reply so the learner can compare */
+  codeSuffix?: string
   deepLink: string
   botUsername: string
   expiresInMs: number
@@ -495,16 +519,19 @@ export interface TelegramLoginStart {
 export async function telegramLoginInit(): Promise<TelegramLoginStart> {
   // #10714 · with a session token the Worker stores this account as the login's target, so the
   // bot webhook attaches Telegram to it instead of creating another account.
+  // H-2 · the browser nonce binds the login code to this browser; the poll must send the same one.
   const res = await call<TelegramLoginStart & { ok: boolean }>('/api/auth/telegram-init', {
     method: 'POST',
+    body: { browser: browserNonce() },
     timeoutMs: 12_000,
   })
   if (!res?.code || !res?.deepLink) throw new CloudError('Telegram havolasi olinmadi.', 'telegram_login_unavailable')
   return {
     code: res.code,
+    codeSuffix: res.codeSuffix || res.code.slice(-4),
     deepLink: res.deepLink,
     botUsername: res.botUsername || 'iqra_uz_bot',
-    expiresInMs: Number(res.expiresInMs ?? 600_000),
+    expiresInMs: Number(res.expiresInMs ?? 180_000),
   }
 }
 
@@ -570,6 +597,20 @@ export async function completeTelegramOpen(rawToken: string): Promise<boolean> {
       set({ status: 'signedOut' })
       return false
     }
+    // M-1 guard: never silently replace a different signed-in account. If this browser already
+    // holds a valid session for someone else, keep that session and ignore the link.
+    const existing = readToken()
+    if (existing && existing !== res.token) {
+      try {
+        const mine = await call<{ user?: { id?: string } }>('/api/auth/me', { timeoutMs: 8000 })
+        if (mine?.user?.id && mine.user.id !== res.user.id) {
+          await bootCloud()
+          return false
+        }
+      } catch {
+        /* the stored token is stale — adopting the fresh session is safe */
+      }
+    }
     adoptSession(res)
     if ((res as any).credits) set({ credits: (res as any).credits })
     await adoptOrPush()
@@ -583,10 +624,17 @@ export async function completeTelegramOpen(rawToken: string): Promise<boolean> {
 
 /** Poll a login code; on `done` the session is adopted here (token saved, state pushed). */
 export async function telegramLoginPoll(code: string): Promise<TelegramPollResult> {
-  const res = await call<AuthReply & { status?: TelegramPollResult }>(
-    `/api/auth/telegram-poll?code=${encodeURIComponent(code)}`,
-    { auth: false, timeoutMs: 10_000 },
-  )
+  let res: AuthReply & { status?: TelegramPollResult }
+  try {
+    res = await call<AuthReply & { status?: TelegramPollResult }>(
+      `/api/auth/telegram-poll?code=${encodeURIComponent(code)}&browser=${encodeURIComponent(browserNonce())}`,
+      { auth: false, timeoutMs: 10_000 },
+    )
+  } catch (error) {
+    // A code made in another browser (or a stale one) can never be redeemed here.
+    if (error instanceof CloudError && error.code === 'wrong_browser') return 'expired'
+    throw error
+  }
   if (res.status !== 'done' || !res.token) return res.status === 'done' ? 'expired' : (res.status ?? 'pending')
   adoptSession(res)
   if ((res as any).credits) set({ credits: (res as any).credits })
@@ -756,6 +804,32 @@ export function browserNonce(): string {
     return fresh
   } catch {
     return 'no-storage-browser'
+  }
+}
+
+/* ── OAuth verifier (M-1): binds the callback's one-time code to this browser ── */
+
+const OAUTH_VERIFIER_KEY = 'kiip-uz.oauth.v1'
+
+/** A random per-browser verifier sent as `v=` when Google/Kakao sign-in starts; kept in localStorage. */
+export function oauthVerifier(): string {
+  try {
+    const saved = localStorage.getItem(OAUTH_VERIFIER_KEY)
+    if (saved && saved.length >= 16) return saved
+    const fresh = [...crypto.getRandomValues(new Uint8Array(24))].map((b) => b.toString(16).padStart(2, '0')).join('').slice(0, 48)
+    localStorage.setItem(OAUTH_VERIFIER_KEY, fresh)
+    return fresh
+  } catch {
+    return 'no-storage-oauth-verifier'
+  }
+}
+
+/** Same value without creating one (for the code exchange after the redirect back). */
+function readOauthVerifier(): string {
+  try {
+    return localStorage.getItem(OAUTH_VERIFIER_KEY) || ''
+  } catch {
+    return ''
   }
 }
 
@@ -989,7 +1063,9 @@ export async function linkStart(provider: 'google' | 'kakao'): Promise<{ url?: s
       body: { provider, from },
       timeoutMs: 12_000,
     })
-    return { url: res?.url, message: res?.message }
+    // The browser verifier rides along so the callback's one-time code is bound to this browser.
+    const url = res?.url ? `${res.url}${res.url.includes('?') ? '&' : '?'}v=${encodeURIComponent(oauthVerifier())}` : undefined
+    return { url, message: res?.message }
   } catch (e) {
     return { message: e instanceof Error ? e.message : 'Link could not start.' }
   }
@@ -1093,18 +1169,33 @@ export async function bootCloud(): Promise<void> {
   if (booted || !cloudAvailable) return
   booted = true
   subscribeState(schedulePush)
-  // Google sign-in comes back from the Worker with the session token in the query string.
+  // M-1 · Google/Kakao sign-in comes back with a single-use `code` bound to this browser's
+  // verifier — never a raw session token. Sensitive query params are stripped immediately.
+  let oauthCode = ''
   try {
     const url = new URL(window.location.href)
-    const fromGoogle = url.searchParams.get('token')
-    if (fromGoogle) {
-      writeToken(fromGoogle)
-      url.searchParams.delete('token')
+    oauthCode = url.searchParams.get('code') || ''
+    if (oauthCode || url.searchParams.has('auth') || url.searchParams.has('token')) {
+      url.searchParams.delete('code')
       url.searchParams.delete('auth')
+      url.searchParams.delete('token')
       window.history.replaceState(null, '', url.toString())
     }
   } catch {
     /* nothing to import */
+  }
+  if (oauthCode) {
+    try {
+      const res = await call<AuthReply>('/api/auth/code', {
+        method: 'POST',
+        body: { code: oauthCode, verifier: readOauthVerifier() },
+        auth: false,
+        timeoutMs: 12_000,
+      })
+      if (res?.token && res?.user) adoptSession(res)
+    } catch {
+      /* a stale or foreign code is ignored — the login screen shows normally */
+    }
   }
   void authConfig()
   if (!readToken()) {

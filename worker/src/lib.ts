@@ -41,6 +41,9 @@ export const FILE_QUOTA_BYTES = 1_073_741_824
 /** One file may not exceed this; the Worker reads it into memory to put it in R2. */
 export const MAX_FILE_BYTES = 20 * 1024 * 1024
 
+/** JSON ceiling for POST /api/agent/chat with attachments (base64 of 4 × 4 MB files ≈ 16 MB). */
+export const MAX_AGENT_BODY = 17_000_000
+
 export const enc = new TextEncoder()
 export const dec = new TextDecoder()
 
@@ -85,6 +88,15 @@ export function randomToken(bytes = 32): string {
 
 export function newId(): string {
   return crypto.randomUUID()
+}
+
+/** decodeURIComponent that answers null instead of throwing on a malformed `%` escape (→ 400, not 500). */
+export function safeDecode(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw)
+  } catch {
+    return null
+  }
 }
 
 export const str = (v: unknown, max = 600): string => (typeof v === 'string' ? v.trim().slice(0, max) : '')

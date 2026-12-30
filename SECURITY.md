@@ -61,12 +61,20 @@ The full engineering reference lives in [`docs/security/`](docs/security/):
 
 ## How the app protects learner data
 
-- **Sessions** — a 256-bit random token; D1 stores only `HMAC-SHA256(SESSION_SECRET, token)` (with a
-  legacy SHA-256 lookup for pre-v5 sessions). Expiry after 30 days. Delivered as an `HttpOnly`,
-  `Secure`, `SameSite=None` cookie (`kiip_sid`) and as a bearer token for `Authorization: Bearer …`.
+- **Sessions** — a 256-bit random token; D1 stores only `HMAC-SHA256(SESSION_SECRET, token)` (plus a
+  legacy SHA-256 lookup limited to sessions created before 2026-12-21). Expiry after 30 days.
+  Delivered as an `HttpOnly`, `Secure`, `SameSite=None` cookie (`kiip_sid`) and as a bearer token for
+  `Authorization: Bearer …`. `SESSION_SECRET` is required — auth routes fail closed (503) without it.
   Every per-user query is scoped to the session's `user_id`.
-- **Passwords** — PBKDF2-HMAC-SHA-256 with a per-user random salt; never logged, never stored in clear.
-  New password accounts stay unverified until the emailed 6-digit code is entered.
+- **Passwords** — PBKDF2-HMAC-SHA-256 with 100,000 iterations and a per-user random salt (legacy
+  5,000-iteration hashes verify and are re-hashed at 100,000 on the next sign-in); 10–128
+  characters, common passwords refused; never logged, never stored in clear. New password accounts
+  stay unverified until the emailed 6-digit code is entered, and an unverified row never keeps a
+  password, handle or referral once the address is proved.
+- **Sign-in handoff** — Google/Kakao redirects carry a single-use 60-second `?code=` bound to the
+  starting browser's verifier (exchanged at `POST /api/auth/code`), never a session token. Telegram
+  one-tap codes are bound to the requesting browser, live 3 minutes and are POST-only; the Login
+  Widget payload is accepted once in a 10-minute window; `?tg_open=` links are single-use.
 - **Brute-force limits** — `auth_attempts` in D1: 10 failures / 10 min per email and 30 per IP on
   sign-in and code verification. Email codes expire after 10 minutes, allow 5 attempts (reserved
   atomically), are single-use and are bound to the requesting browser.
@@ -84,7 +92,12 @@ The full engineering reference lives in [`docs/security/`](docs/security/):
 - **CORS** — strict allowlist of the production origins and local dev servers; no wildcard.
 - **Security headers** — `public/_headers` on Pages and the Worker's own responses set `nosniff`,
   `X-Frame-Options: DENY`, `Referrer-Policy`, `Permissions-Policy`, HSTS and a strict
-  `Content-Security-Policy` limited to self plus YouTube embeds and the Telegram widget.
+  `Content-Security-Policy` limited to self plus YouTube embeds and the Telegram widget (no
+  `'unsafe-inline'` in `script-src`; the pre-paint theme script is `/theme-boot.js`). The Worker is
+  reachable only through `https://iqra.useclasspilot.com/api/*` (`workers_dev = false`).
+- **Public certificate verification** — the QR page is honest about what it is: a record of the
+  learner's own mock-test score (`selfReported: true`, `verified: false`), not a server-graded exam
+  or an official KIIP/TOPIK result.
 - **No secrets in the repository** — every key is a Cloudflare Worker secret (`wrangler secret put`);
   the repo only carries public identifiers such as the Google OAuth client ID.
 - **Account deletion** — `DELETE /api/account` removes every D1 row and every R2 object that

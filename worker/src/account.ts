@@ -10,7 +10,7 @@
  * word O‘CHIRISH) in `confirm`, and the seeded demo accounts that make Jamoa look alive are refused.
  */
 import { type Env } from './lib'
-import { sessionCookie, sessionUser } from './auth'
+import { identitiesOf, sessionCookie, sessionUser } from './auth'
 import { fail, readJson, reply } from './http'
 
 /** Tables keyed by `user_id`, wiped in one pass. */
@@ -31,6 +31,7 @@ const USER_TABLES = [
   'user_stats',
   'user_identities',
   'newsletter_sends',
+  'auth_codes',
   // v21 · reader (Library & Reader) progress, highlights, notes and private BYO-PDFs
   'user_book_progress',
   'user_book_highlights',
@@ -139,12 +140,20 @@ export async function apiAccount(request: Request, env: Env, path: string): Prom
   removed.rows += await run(env, 'DELETE FROM social_follows WHERE follower_id = ?1 OR following_id = ?1', user.id)
   removed.rows += await run(env, 'DELETE FROM social_blocks WHERE blocker_id = ?1 OR blocked_id = ?1', user.id)
   removed.rows += await run(env, 'DELETE FROM friend_nudges WHERE from_user_id = ?1 OR to_user_id = ?1', user.id)
-  // Rows keyed by something other than user_id.
-  removed.rows += await run(env, 'DELETE FROM email_codes WHERE email = ?1', user.email)
-  removed.rows += await run(env, 'DELETE FROM contact_messages WHERE email = ?1', user.email)
+  // Rows keyed by something other than user_id. Every email address that proved this account
+  // (primary + linked email/Google identities) loses its leftover codes and auth attempts too.
+  const emails = new Set<string>([String(user.email || '').trim().toLowerCase()].filter(Boolean))
+  for (const ident of await identitiesOf(env, user.id)) {
+    if (ident.email) emails.add(ident.email.trim().toLowerCase())
+    if (ident.provider === 'email' && ident.provider_user_id) emails.add(ident.provider_user_id.trim().toLowerCase())
+  }
+  for (const mail of emails) {
+    removed.rows += await run(env, 'DELETE FROM email_codes WHERE email = ?1', mail)
+    removed.rows += await run(env, 'DELETE FROM contact_messages WHERE email = ?1', mail)
+    removed.rows += await run(env, 'DELETE FROM auth_attempts WHERE email = ?1', mail)
+  }
   removed.rows += await run(env, 'DELETE FROM social_reports WHERE reporter_id = ?1 OR target_user_id = ?1', user.id)
   removed.rows += await run(env, 'DELETE FROM telegram_login_codes WHERE user_id = ?1', user.id)
-  removed.rows += await run(env, 'DELETE FROM auth_attempts WHERE email = ?1', user.email)
   // Rate-limit buckets keyed by this account (agent:u:<id>, ocr:uday:<id>, …) end with `:<id>`.
   removed.rows += await run(env, 'DELETE FROM api_rate_limits WHERE bucket_key LIKE ?1', `%:${user.id}`)
 

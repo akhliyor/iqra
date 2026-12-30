@@ -16,6 +16,7 @@ const CORE = [
   '/iqra-logo.png',
   '/iqra-logo-luminous.png',
   '/iqra-email-logo.png',
+  '/theme-boot.js',
   '/favicon.svg',
   '/privacy',
   '/terms',

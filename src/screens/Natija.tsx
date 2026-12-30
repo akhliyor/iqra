@@ -956,7 +956,7 @@ export function Natija({ open, onOpenSettings }: { open: (r: StepRoute) => void;
               <p className="t-caption mt-2 text-ink2">
                 {L(
                   'Sertifikat hisobingizga bog‘lanadi — QR kod orqali istalgan brauzerda tekshiriladi.',
-                  'A certificate is tied to your account — verified by QR in any browser.',
+                  'A certificate is tied to your account — its QR opens this record in any browser (a self-reported mock score).',
                 )}
                 {cloud.status === 'guest'
                   ? L(' Mehmon rejimida sertifikat berilmaydi.', ' No certificates in guest mode.')

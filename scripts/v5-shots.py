@@ -12,7 +12,7 @@ import time
 from playwright.sync_api import sync_playwright
 
 BASE = os.environ.get("APP_URL", "https://kiip-uzbek-prep.pages.dev/")
-API = os.environ.get("API_URL", "https://kiip-uzbek-api.allen-ali.workers.dev")
+API = os.environ.get("API_URL", "https://iqra.useclasspilot.com")
 OUT = "/workspace/work/kiip-uzbek-prep/screenshots"
 ROOT = "/workspace/work/kiip-uzbek-prep"
 os.makedirs(OUT, exist_ok=True)
@@ -307,7 +307,7 @@ def main():
         decoded = page.evaluate(
             """async () => {
               const a = new Audio('/__tts');
-              a.src = 'https://kiip-uzbek-api.allen-ali.workers.dev/api/tts?text=' + encodeURIComponent('감사합니다') + '&lang=ko';
+              a.src = 'https://iqra.useclasspilot.com/api/tts?text=' + encodeURIComponent('감사합니다') + '&lang=ko';
               return await new Promise((resolve) => {
                 const t = setTimeout(() => resolve({ ok: false, why: 'timeout', ready: a.readyState }), 12000);
                 a.oncanplaythrough = () => { clearTimeout(t); resolve({ ok: true, duration: a.duration, ready: a.readyState }); };

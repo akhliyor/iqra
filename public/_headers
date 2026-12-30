@@ -14,7 +14,7 @@
   Strict-Transport-Security: max-age=31536000; includeSubDomains
   X-XSS-Protection: 0
   X-Permitted-Cross-Domain-Policies: none
-  Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline' https://telegram.org; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://i.ytimg.com https://*.ytimg.com https://www.youtube.com https://telegram.org https://*.telegram.org; media-src 'self' blob: data:; font-src 'self' data:; connect-src 'self'; frame-src https://www.youtube-nocookie.com https://www.youtube.com https://oauth.telegram.org https://telegram.org; worker-src 'self'; manifest-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'
+  Content-Security-Policy: default-src 'self'; script-src 'self' https://telegram.org; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://i.ytimg.com https://*.ytimg.com https://www.youtube.com https://telegram.org https://*.telegram.org; media-src 'self' blob: data:; font-src 'self' data:; connect-src 'self'; frame-src https://www.youtube-nocookie.com https://www.youtube.com https://oauth.telegram.org https://telegram.org; worker-src 'self'; manifest-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'
 
 # The shell must never be cached as stale HTML pointing at a bundle that no longer exists.
 /index.html
@@ -55,4 +55,8 @@
   Cache-Control: public, max-age=3600
 
 /sw.js
+  Cache-Control: public, max-age=0, must-revalidate
+
+# Pre-paint theme script (replaces the old inline script; CSP allows no inline scripts).
+/theme-boot.js
   Cache-Control: public, max-age=0, must-revalidate

@@ -24,16 +24,19 @@
  *   - BYO-PDFs are owner-only on every read (`user_id = session user`), stored in R2 under
  *     `user-pdfs/{userId}/{pdfId}.pdf`, and counted in the learner's 1 GB `user_files` quota.
  */
-import { type Env, FILE_QUOTA_BYTES, newId, str, strList } from './lib'
+import { type Env, FILE_QUOTA_BYTES, newId, safeDecode, str, strList } from './lib'
 import { sessionUser, type SessionUser } from './auth'
 import { cors, fail, readJson, reply, SECURITY_HEADERS } from './http'
 import { chatJson } from './ai'
-import { creditsExhaustedBody, spendAiTurn } from './v7'
+import { creditsExhaustedBody, refundAiTurn, spendAiTurn } from './v7'
 import { parseDocuments, upstageConfigured } from './upstage'
 import { DAY_MS, rateLimit } from './rate'
 
 export const MAX_PDF_BYTES = 25 * 1024 * 1024
 export const READER_AI_TTL_MS = 30 * 24 * 60 * 60 * 1000
+/** Ceiling for stored page text per private PDF (POST /api/library/pdfs/:id/text). */
+export const MAX_PDF_TEXT_PAGES = 2000
+export const MAX_PDF_TEXT_JSON = 400_000
 
 export type ReaderLang = 'uz' | 'en'
 export type ReaderAiKind = 'summary' | 'flashcards' | 'exercises'
@@ -521,6 +524,11 @@ async function uploadPdf(request: Request, env: Env, user: SessionUser): Promise
   if (!env.UPLOADS) return fail(503, 'storage_not_configured', 'Cloud storage is not configured on this server.', request)
   const type = request.headers.get('content-type') || ''
   if (!type.includes('multipart/form-data')) return fail(415, 'bad_content_type', 'Send the PDF as multipart/form-data.', request)
+  // Refuse an oversized body from its Content-Length before parsing multipart into memory.
+  const declaredLength = Number(request.headers.get('content-length') || 0)
+  if (declaredLength > MAX_PDF_BYTES + 2 * 1024 * 1024) {
+    return fail(413, 'file_too_large', `A PDF must be ${Math.round(MAX_PDF_BYTES / 1024 / 1024)} MB or smaller.`, request)
+  }
   let form: FormData
   try {
     form = await request.formData()
@@ -631,7 +639,8 @@ async function apiLibraryPdfs(request: Request, env: Env, segs: string[], rawPat
       request,
     )
   }
-  const pdfId = decodeURIComponent(segs[0] || '')
+  const pdfId = safeDecode(segs[0] || '')
+  if (pdfId === null) return fail(400, 'bad_request', 'Bad PDF id.', request)
   const pdf = await pdfOwned(env, user.id, pdfId)
   // 404 for another account's PDF: never reveal that it exists.
   if (!pdf) return fail(404, 'pdf_not_found', 'That PDF is not in your library.', request)
@@ -746,8 +755,16 @@ async function apiLibraryPdfs(request: Request, env: Env, segs: string[], rawPat
     if (at >= 0) pages[at] = { page, text }
     else pages.push({ page, text })
     pages.sort((a, b) => Number(a.page) - Number(b.page))
+    // Cap the stored row: D1 rejects a row over ~1 MB and a pasted book should not grow unbounded.
+    if (pages.length > MAX_PDF_TEXT_PAGES) {
+      return fail(413, 'too_many_pages', 'Too many pages of text for one PDF.', request)
+    }
+    const serialised = JSON.stringify(pages)
+    if (serialised.length > MAX_PDF_TEXT_JSON) {
+      return fail(413, 'too_large', 'The stored text for this PDF is too large.', request)
+    }
     await env.DB.prepare("UPDATE user_uploaded_pdfs SET ocr_status = 'partial', ocr_json = ?1, page_count = ?2 WHERE id = ?3 AND user_id = ?4")
-      .bind(JSON.stringify(pages), Math.max(Number(pdf.page_count || 0), pages[pages.length - 1]?.page || 1), pdfId, user.id)
+      .bind(serialised, Math.max(Number(pdf.page_count || 0), pages[pages.length - 1]?.page || 1), pdfId, user.id)
       .run()
     return reply({ ok: true, pages }, 200, request)
   }
@@ -943,6 +960,8 @@ async function apiBookAi(request: Request, env: Env, idOrSlug: string): Promise<
   }
 
   if (!payload) {
+    // The model failed to answer: give the learner's AI turn back instead of charging for nothing.
+    await refundAiTurn(env, user, spend.source)
     return reply(
       {
         ok: false,
@@ -1112,9 +1131,12 @@ export async function apiBooks(request: Request, env: Env, path: string): Promis
   const url = new URL(request.url)
   const rest = path.slice('/api/books/'.length)
   const parts = rest.split('/')
-  const idOrSlug = decodeURIComponent(parts[0] || '')
+  const idOrSlug = safeDecode(parts[0] || '')
+  if (idOrSlug === null) return fail(400, 'bad_request', 'Bad book id.', request)
   const action = parts[1] || ''
-  const subId = parts[2] ? decodeURIComponent(parts[2]) : ''
+  const subIdRaw = parts[2] ? safeDecode(parts[2]) : ''
+  if (subIdRaw === null) return fail(400, 'bad_request', 'Bad id.', request)
+  const subId = subIdRaw
   if (!idOrSlug) return fail(400, 'bad_request', 'Book id is required.', request)
 
   if (!action) {
